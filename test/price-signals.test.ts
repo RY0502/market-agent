@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { calculatePriceSignals } from '../src/price-signals.js';
 import { screen } from '../src/bhav.js';
+import { loadScreeningConfig } from '../src/screening.js';
 import { equity } from './helpers.js';
 import { NSE_RESEARCH_POLICY } from '../src/research-policy.js';
 
@@ -56,7 +57,7 @@ test('screen supplies fresh signals before research and preserves endpoint high-
   const result = screen({
     current: [current], days: [[base], [], [current]], baseline: base.date,
     missingDates: ['2026-10-22'],
-  })[0]!;
+  }, loadScreeningConfig({}))[0]!;
   assert.equal(result.change, 50);
   assert.equal(result.priceSignals?.closeChangePercent, 10);
   assert.equal(result.priceSignals?.missingStockObservations, 1);

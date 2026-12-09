@@ -266,13 +266,14 @@ Return ONLY a JSON object:
                 if (options.milvusService) {
                   const vector = await options.embeddings.embedQuery(observation);
                   const matchedInsight = await options.milvusService.searchInsight(vector, 1, options.similarityThreshold, 'monthly');
+                  const outcome: 'positive' | 'negative' = isCorrect ? 'positive' : 'negative';
 
                   if (matchedInsight) {
-                    await options.milvusService.fortifyInsight(matchedInsight, symbol, options.currentDate, observation, vector, 'monthly');
+                    await options.milvusService.fortifyInsight(matchedInsight, symbol, options.currentDate, observation, vector, 'monthly', outcome);
                     itemResult.fortified = true;
                     fortifiedCount++;
                   } else {
-                    await options.milvusService.insertInsight(vector, observation, category, options.currentDate, symbol, 'monthly');
+                    await options.milvusService.insertInsight(vector, observation, category, options.currentDate, symbol, 'monthly', outcome);
                     itemResult.inserted = true;
                     insertedCount++;
                   }
@@ -304,11 +305,13 @@ Return ONLY a JSON object:
             console.log(`[Prediction Accuracy] Skipping short-term fact re-evaluation for ${symbol}; evaluated ${daysSince} days ago (< 7 days).`);
           } else {
             try {
+              const outcome: 'positive' | 'negative' = isCorrect ? 'positive' : 'negative';
+              const closeGainPct = row.price > 0 ? ((eq.close - row.price) / row.price) * 100 : gainPct;
               const outcomeDesc = isCorrect
-                ? `Achieved short-term profit accuracy (${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% rise from base INR ${row.price} to high INR ${eq.high}, close INR ${eq.close}), satisfying the profit threshold.`
-                : `Missed short-term profit target (${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% move from base INR ${row.price} to high INR ${eq.high}, close INR ${eq.close}), failing the profit threshold.`;
+                ? `Achieved short-term profit accuracy (${closeGainPct >= 0 ? '+' : ''}${closeGainPct.toFixed(2)}% close, peak ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% from base INR ${row.price} to high INR ${eq.high}, close INR ${eq.close}), satisfying the profit threshold.`
+                : `Missed short-term profit target (${closeGainPct >= 0 ? '+' : ''}${closeGainPct.toFixed(2)}% close, peak ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% from base INR ${row.price} to high INR ${eq.high}, close INR ${eq.close}), failing the profit threshold.`;
 
-              const shortTermFact = `${row.name} (${symbol}): Short-term price movement from bhavcopy data showed ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% return (${outcomeDesc}) following previous ${row.profit_probability} outlook. Traded turnover: INR ${(eq.turnover / 10_000_000).toFixed(2)} Cr.`;
+              const shortTermFact = `${row.name} (${symbol}): Short-term price movement from bhavcopy data showed ${closeGainPct >= 0 ? '+' : ''}${closeGainPct.toFixed(2)}% close / ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% peak return (${outcomeDesc}) following previous ${row.profit_probability} outlook. Traded turnover: INR ${(eq.turnover / 10_000_000).toFixed(2)} Cr.`;
               const category = 'Short-Term Price Movement Fact';
               itemResult.observation = shortTermFact;
               itemResult.category = category;
@@ -318,11 +321,11 @@ Return ONLY a JSON object:
                 const matchedInsight = await options.milvusService.searchInsight(vector, 1, options.similarityThreshold, 'short_term');
 
                 if (matchedInsight) {
-                  await options.milvusService.fortifyInsight(matchedInsight, symbol, options.currentDate, shortTermFact, vector, 'short_term');
+                  await options.milvusService.fortifyInsight(matchedInsight, symbol, options.currentDate, shortTermFact, vector, 'short_term', outcome);
                   itemResult.fortified = true;
                   fortifiedCount++;
                 } else {
-                  await options.milvusService.insertInsight(vector, shortTermFact, category, options.currentDate, symbol, 'short_term');
+                  await options.milvusService.insertInsight(vector, shortTermFact, category, options.currentDate, symbol, 'short_term', outcome);
                   itemResult.inserted = true;
                   insertedCount++;
                 }
@@ -347,8 +350,8 @@ Return ONLY a JSON object:
 export async function evaluatePreviousRun(
   options: EvaluatePreviousRunOptions,
 ): Promise<EvaluationSummary> {
-  const thresholdPct = options.thresholdPct ?? 2.0;
-  const similarityThreshold = options.similarityThreshold ?? 0.82;
+  const thresholdPct = options.thresholdPct ?? 5.0;
+  const similarityThreshold = options.similarityThreshold ?? 0.50;
   const request = options.request ?? fetch;
 
   const supabase = createClient(options.supabaseUrl, options.supabaseKey, {
@@ -356,12 +359,12 @@ export async function evaluatePreviousRun(
     global: { fetch: request },
   });
 
-  // Find the latest updated_at from the previous run
+  // Fetch recent run timestamps (avoid range filters here so short-term evaluation targets ~7 days / 5 trading days)
   let query = supabase.from('top_gainers').select('updated_at').order('updated_at', { ascending: false });
   if (options.currentRunStartedAt) {
     query = query.lt('updated_at', options.currentRunStartedAt);
   }
-  const { data: latestDateRows, error: dateError } = await query.limit(1);
+  const { data: latestDateRows, error: dateError } = await query.limit(250);
 
   if (dateError) {
     console.warn('[Prediction Accuracy] Failed to query previous runs from Supabase:', dateError.message);
@@ -373,8 +376,21 @@ export async function evaluatePreviousRun(
     return { evaluatedCount: 0, correctCount: 0, fortifiedCount: 0, insertedCount: 0, results: [] };
   }
 
-  const previousRunUpdatedAt = latestDateRows[0]!.updated_at;
-  const previousRunDaysElapsed = Math.max(0, Math.round((new Date(options.currentDate).getTime() - new Date(previousRunUpdatedAt).getTime()) / (1000 * 60 * 60 * 24)));
+  const distinctTimestamps = [...new Set(latestDateRows.map(r => r.updated_at).filter(Boolean))];
+  const currentTimeMs = new Date(options.currentDate).getTime();
+  const daysFromCurrent = (ts: string) => Math.max(0, Math.round((currentTimeMs - new Date(ts).getTime()) / (1000 * 60 * 60 * 24)));
+  const weekCandidates = distinctTimestamps
+    .map(ts => ({ ts, days: daysFromCurrent(ts) }))
+    .filter(item => item.days >= 5 && item.days <= 12)
+    .sort((a, b) => Math.abs(a.days - 7) - Math.abs(b.days - 7) || b.days - a.days);
+  const olderFallback = weekCandidates.length
+    ? weekCandidates
+    : distinctTimestamps
+      .map(ts => ({ ts, days: daysFromCurrent(ts) }))
+      .filter(item => item.days >= 5)
+      .sort((a, b) => a.days - b.days);
+  const previousRunUpdatedAt = (olderFallback[0]?.ts ?? distinctTimestamps[0])!;
+  const previousRunDaysElapsed = daysFromCurrent(previousRunUpdatedAt);
 
   // Fetch all rows for the previous run from top_gainers (and top_losers)
   const [gainersRes, losersRes] = await Promise.all([
@@ -422,12 +438,13 @@ export async function evaluatePreviousRun(
 
     const currentHigh = eq.high;
     const gainPct = ((currentHigh - prevClose) / prevClose) * 100;
+    const closeGainPct = ((eq.close - prevClose) / prevClose) * 100;
 
     let isCorrect = false;
     if (prob === 'high' || prob === 'medium') {
-      isCorrect = gainPct >= thresholdPct;
+      isCorrect = gainPct >= thresholdPct && closeGainPct > 0;
     } else if (prob === 'low') {
-      isCorrect = currentHigh <= prevClose;
+      isCorrect = eq.close <= prevClose && currentHigh <= prevClose;
     }
 
     candidatesToEvaluate.push({
@@ -499,7 +516,7 @@ export async function evaluatePreviousRun(
           ];
 
           const posCandidatesToEvaluate: CandidateToProcess[] = [];
-          const posThresholdPct = options.positionalThresholdPct ?? 5.0;
+          const posThresholdPct = options.positionalThresholdPct ?? 10.0;
           const posMinRupeesGain = options.positionalMinRupeesGain ?? 100;
 
           for (const row of posPastRows) {
@@ -515,15 +532,15 @@ export async function evaluatePreviousRun(
             const prevClose = row.price;
             if (!prevClose || prevClose <= 0) continue;
 
-            const currentHigh = eq.high;
-            const gainPct = ((currentHigh - prevClose) / prevClose) * 100;
-            const rsGain = currentHigh - prevClose;
+            const currentClose = eq.close;
+            const gainPct = ((currentClose - prevClose) / prevClose) * 100;
+            const rsGain = currentClose - prevClose;
 
             let isCorrect = false;
             if (prob === 'high' || prob === 'medium') {
               isCorrect = gainPct >= posThresholdPct || rsGain >= posMinRupeesGain;
             } else if (prob === 'low') {
-              isCorrect = currentHigh <= prevClose;
+              isCorrect = currentClose <= prevClose;
             }
 
             posCandidatesToEvaluate.push({

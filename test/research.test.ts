@@ -262,3 +262,37 @@ test('rankStocks ranks safer options with high profit probability above low-prob
   assert.ok(computeSafetyRankScore(stockB) > computeSafetyRankScore(stockC));
   assert.ok(computeSafetyRankScore(stockC) > computeSafetyRankScore(stockA));
 });
+
+test('computeSafetyRankScore penalizes negative Milvus history, extended runners, and does not ban PE > 70 compounders', () => {
+  const compounder = {
+    candidate: candidate({
+      symbol: 'COMPOUND',
+      averageTurnover: 400_000_000,
+      turnover20dCr: 40,
+      setupScore: 85,
+      prior5dReturnPercent: 1.5,
+      insightFortified: 2,
+    }),
+    research: research('COMPOUND', { profitProbability: 'medium', pe: { value: 82 } as any, fundamentalRisk: 25 }),
+    riskScore: 25,
+    recoveryScore: 70,
+    rank: 1,
+  };
+
+  const negHistoryExtended = {
+    candidate: candidate({
+      symbol: 'NEGTRAP',
+      averageTurnover: 80_000_000,
+      turnover20dCr: 8,
+      setupScore: 30,
+      prior5dReturnPercent: 8.5,
+      negativeInsightFortified: 3,
+    }),
+    research: research('NEGTRAP', { profitProbability: 'medium', pe: { value: 18 } as any, fundamentalRisk: 25 }),
+    riskScore: 25,
+    recoveryScore: 40,
+    rank: 2,
+  };
+
+  assert.ok(computeSafetyRankScore(compounder) > computeSafetyRankScore(negHistoryExtended));
+});

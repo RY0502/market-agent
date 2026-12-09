@@ -449,3 +449,85 @@ test('evaluatePreviousRun records short-term price movement facts in Milvus dire
   }
 });
 
+test('evaluatePreviousRun prefers 7-day window, rejects faded intraday spikes closing red, and stores outcome', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pred-week-'));
+  try {
+    const yesterdayTs = '2026-11-17T12:00:00.000Z';
+    const weekAgoTs = '2026-11-11T12:00:00.000Z';
+    const currentRunDate = '2026-11-18';
+
+    const weekRows = [
+      {
+        name: 'Faded Trap Ltd',
+        price: 100,
+        profit_probability: 'high',
+        report_url: 'https://reports.example.com/gainers/TRAP.html',
+        updated_at: weekAgoTs,
+      },
+      {
+        name: 'Real Winner Ltd',
+        price: 100,
+        profit_probability: 'high',
+        report_url: 'https://reports.example.com/gainers/WIN.html',
+        updated_at: weekAgoTs,
+      },
+    ];
+
+    const currentEquities: Equity[] = [
+      // TRAP spiked +6% intraday (high=106 >= 5%) BUT closed red at 99 -> must fail close follow-through!
+      { symbol: 'TRAP', isin: 'INE001T01001', name: 'Faded Trap Ltd', date: currentRunDate, close: 99, high: 106, low: 98, volume: 100, turnover: 200_000_000 },
+      // WIN closed +5.5% green -> passes!
+      { symbol: 'WIN', isin: 'INE002W01001', name: 'Real Winner Ltd', date: currentRunDate, close: 105.5, high: 107, low: 100, volume: 100, turnover: 300_000_000 },
+    ];
+
+    const insertedMilvus: any[] = [];
+    const mockMilvus: any = {
+      searchInsight: async () => null,
+      insertInsight: async (_v: number[], text: string, _c: string, _d: string, symbol: string, term?: string, outcome?: string) => {
+        insertedMilvus.push({ symbol, text, term, outcome });
+      },
+      fortifyInsight: async () => {},
+    };
+
+    let selectedEqTs = '';
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.searchParams.get('select') === 'updated_at') {
+        return Response.json([{ updated_at: yesterdayTs }, { updated_at: weekAgoTs }]);
+      }
+      if (url.pathname.includes('top_gainers')) {
+        selectedEqTs = url.searchParams.get('updated_at') ?? '';
+        return Response.json(weekRows);
+      }
+      return Response.json([]);
+    };
+
+    const summary = await evaluatePreviousRun({
+      supabaseUrl: 'https://example.supabase.co',
+      supabaseKey: 'test-key',
+      bhavStore: new BhavStore(root),
+      dataDir: root,
+      currentDate: currentRunDate,
+      currentEquities,
+      currentRunStartedAt: '2026-11-18T14:00:00.000Z',
+      milvusService: mockMilvus,
+      embeddings: { embedQuery: async () => Array(2048).fill(0.1) } as any,
+      exaSearch: async () => [],
+      textLlm: async () => '{}',
+      request: mockFetch,
+      enablePositionalEvaluation: false,
+    });
+
+    assert.equal(selectedEqTs, `eq.${weekAgoTs}`, 'Must evaluate 7-day run instead of yesterday T-1 run');
+    assert.equal(summary.evaluatedCount, 2);
+    assert.equal(summary.correctCount, 1, 'Only WIN closing green >= +5% passes; red-close spike TRAP fails');
+
+    const trap = insertedMilvus.find(m => m.symbol === 'TRAP')!;
+    const win = insertedMilvus.find(m => m.symbol === 'WIN')!;
+    assert.equal(trap.outcome, 'negative');
+    assert.equal(win.outcome, 'positive');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+

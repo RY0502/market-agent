@@ -31,6 +31,9 @@ export interface ScreeningRule {
   minPrice: number;
   maxPrice: number;
   minTurnoverCr?: number;
+  screenMode?: 'high_to_high' | 'clean_close';
+  maxGainPercent?: number;
+  minCloseLocInRange?: number;
 }
 export interface ScreeningConfig {
   lookbackDays: number;
@@ -55,6 +58,11 @@ export function loadScreeningConfig(env?: Record<string, string | undefined>): S
   const fallbackTurnover = parsed.MIN_DAILY_TURNOVER_CR;
   const gainersTurnover = parsed.GAINERS_MIN_TURNOVER_CR ?? fallbackTurnover;
   const losersTurnover = parsed.LOSERS_MIN_TURNOVER_CR ?? fallbackTurnover;
+  const rawMode = env.GAINERS_SCREEN_MODE?.trim();
+  const screenMode = rawMode === 'clean_close' || rawMode === 'high_to_high' ? rawMode : undefined;
+  const maxGainRaw = env.GAINERS_MAX_GAIN_PCT !== undefined ? Number(env.GAINERS_MAX_GAIN_PCT) : undefined;
+  const minCloseLocRaw = env.GAINERS_MIN_CLOSE_LOC !== undefined ? Number(env.GAINERS_MIN_CLOSE_LOC) : undefined;
+
   return {
     lookbackDays: parsed.LOOKBACK_DAYS,
     gainers: {
@@ -62,12 +70,36 @@ export function loadScreeningConfig(env?: Record<string, string | undefined>): S
       minPrice: parsed.GAINERS_MIN_PRICE,
       maxPrice: parsed.GAINERS_MAX_PRICE,
       ...(gainersTurnover !== undefined && gainersTurnover > 0 ? { minTurnoverCr: gainersTurnover } : {}),
+      ...(screenMode ? { screenMode } : {}),
+      ...(maxGainRaw !== undefined && Number.isFinite(maxGainRaw) && maxGainRaw > 0 ? { maxGainPercent: maxGainRaw } : {}),
+      ...(minCloseLocRaw !== undefined && Number.isFinite(minCloseLocRaw) && minCloseLocRaw >= 0 ? { minCloseLocInRange: minCloseLocRaw } : {}),
     },
     losers: {
       threshold: parsed.LOSERS_DECREASE_PCT,
       minPrice: parsed.LOSERS_MIN_PRICE,
       maxPrice: parsed.LOSERS_MAX_PRICE,
       ...(losersTurnover !== undefined && losersTurnover > 0 ? { minTurnoverCr: losersTurnover } : {}),
+    },
+  };
+}
+
+/**
+ * Production screening defaults backed by 33-day walk-forward NSE analysis:
+ * avoids chasing single-day high-to-high blowoffs and enforces >= 10 Cr 20d liquidity
+ * and clean close strength even if VM .env retains older legacy parameters.
+ */
+export function loadProductionScreeningConfig(env?: Record<string, string | undefined>): ScreeningConfig {
+  const base = loadScreeningConfig(env);
+  const resolvedMode = base.gainers.screenMode ?? 'clean_close';
+  return {
+    ...base,
+    gainers: {
+      ...base.gainers,
+      screenMode: resolvedMode,
+      threshold: resolvedMode === 'clean_close' ? Math.min(base.gainers.threshold, 3.5) : base.gainers.threshold,
+      maxGainPercent: base.gainers.maxGainPercent ?? 10.5,
+      minCloseLocInRange: base.gainers.minCloseLocInRange ?? 0.55,
+      minTurnoverCr: Math.max(base.gainers.minTurnoverCr ?? 0, 10),
     },
   };
 }

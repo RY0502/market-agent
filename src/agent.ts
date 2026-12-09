@@ -5,11 +5,45 @@ import { createResearcher } from './research.js';
 import { createPublisher } from './publish.js';
 import { resetFrameworkState } from './neon.js';
 import { createReporter, purgeReportStorage, verifyReportHosting } from './report-storage.js';
-import { todayIST } from './dates.js';
+import { todayIST, addDays } from './dates.js';
 import { enrichStocks } from './tradingview.js';
 import { evaluatePreviousRun } from './prediction-accuracy.js';
 import { createMilvusService } from './milvus.js';
 import { BhavStore } from './bhav.js';
+
+const IST_DATE = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' });
+
+export async function fetchRecentTopGainers(
+  supabaseUrl: string,
+  supabaseKey: string,
+  asOfDate: string,
+  maxTradingRuns = 7,
+): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  if (!supabaseUrl || !supabaseKey) return counts;
+  try {
+    const endpoint = `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/top_gainers?select=symbol,updated_at&order=updated_at.desc&limit=350`;
+    const res = await fetch(endpoint, {
+      headers: { apikey: supabaseKey, Authorization: `Bearer ${supabaseKey}` },
+    });
+    if (!res.ok) return counts;
+    const rows = await res.json() as { symbol?: string; updated_at?: string }[];
+    const minCalendarDate = addDays(asOfDate, -14);
+    const seenDates = new Set<string>();
+    for (const row of rows) {
+      if (!row.symbol || !row.updated_at) continue;
+      const runDate = IST_DATE.format(new Date(row.updated_at));
+      if (runDate >= asOfDate || runDate < minCalendarDate) continue;
+      seenDates.add(runDate);
+      if (seenDates.size > maxTradingRuns) continue;
+      const sym = row.symbol.toUpperCase();
+      counts.set(sym, (counts.get(sym) ?? 0) + 1);
+    }
+  } catch (err) {
+    console.warn('[Agent] Failed to query recent top_gainers for repeat suppression:', err);
+  }
+  return counts;
+}
 
 export interface RunAgentOptions {
   date?: string;
@@ -29,6 +63,7 @@ export async function runAgent(options: RunAgentOptions = {}): Promise<Job> {
     publish: createPublisher(config.SUPABASE_URL, config.SUPABASE_SERVICE_ROLE_KEY, config.DATA_DIR),
     report: createReporter(config),
     purgeReports: () => purgeReportStorage(config).then(() => {}),
+    recentSymbols: asOfDate => fetchRecentTopGainers(config.SUPABASE_URL, config.SUPABASE_SERVICE_ROLE_KEY, asOfDate),
     evaluatePredictions: async (job, currentEquities) => {
       try {
         const milvus = createMilvusService();
@@ -39,7 +74,7 @@ export async function runAgent(options: RunAgentOptions = {}): Promise<Job> {
           currentDate: job.date,
           currentEquities,
           currentRunStartedAt: job.createdAt,
-          thresholdPct: config.PROFIT_ACCURACY_THRESHOLD_PCT,
+          thresholdPct: Math.max(config.PROFIT_ACCURACY_THRESHOLD_PCT, 5.0),
           similarityThreshold: config.MILVUS_SIMILARITY_THRESHOLD,
           milvusService: milvus,
         });

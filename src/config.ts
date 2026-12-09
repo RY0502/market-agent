@@ -30,8 +30,8 @@ export function loadConfig() {
     MILVUS_ADDRESS: z.string().optional(),
     MILVUS_TOKEN: z.string().optional(),
     MILVUS_COLLECTION_NAME: z.string().default('market_insights'),
-    PROFIT_ACCURACY_THRESHOLD_PCT: z.coerce.number().default(2.0),
-    MILVUS_SIMILARITY_THRESHOLD: z.coerce.number().default(0.82),
+    PROFIT_ACCURACY_THRESHOLD_PCT: z.coerce.number().default(5.0),
+    MILVUS_SIMILARITY_THRESHOLD: z.coerce.number().default(0.50),
   }).parse(process.env);
   return { ...env, ...loadReportConfig(), DATA_DIR: path.resolve(env.DATA_DIR) };
 }

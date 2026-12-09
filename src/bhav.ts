@@ -41,7 +41,18 @@ export interface Candidate {
   averageTurnoverCr?: number;
   volatility: number;
   observations: number;
+  closeChange1dPercent?: number;
+  closeLocInRange?: number;
+  tightRange10dPercent?: number;
+  prior5dReturnPercent?: number;
+  prior20dReturnPercent?: number;
+  volumeRatio20d?: number;
+  turnover20dCr?: number;
+  marketBreadthPercent?: number;
+  setupScore?: number;
+  recentRepeatCount?: number;
   insightFortified?: number;
+  negativeInsightFortified?: number;
   insightText?: string;
   shortTermGuidance?: string;
   monthlyGuidance?: string;
@@ -59,6 +70,9 @@ export interface BhavHistory {
   current: Equity[];
   days: Equity[][];
   baseline: string;
+  contextDays?: Equity[][];
+  contextDates?: string[];
+  marketBreadth?: { positive10dPercent: number; totalEligible: number };
 }
 
 export class MissingBhavcopy extends Error {}
@@ -274,16 +288,44 @@ export class BhavStore {
     if (!baseline) throw new UnavailableHistory(`No historical bhavcopy available on or after ${target} and before ${date}; ${settings.lookbackDays}-day comparison skipped`);
     const days: Equity[][] = [];
     const dates: string[] = [];
-    for (const [day, rows] of loadedDays) {
+    const contextDays: Equity[][] = [];
+    const contextDates: string[] = [];
+    const loadedArray = [...loadedDays.entries()];
+    for (const [day, rows] of loadedArray) {
+      const filtered = rows.filter(row => ids.has(row.isin));
+      contextDays.push(filtered);
+      contextDates.push(day);
       if (day >= baseline) {
-        days.push(rows.filter(row => ids.has(row.isin)));
+        days.push(filtered);
         dates.push(day);
       }
     }
     days.push(current);
     dates.push(date);
+    contextDays.push(current);
+    contextDates.push(date);
+
+    // Compute 10-trading-day market breadth across price-eligible liquid equities
+    let marketBreadth: BhavHistory['marketBreadth'];
+    if (loadedArray.length >= 2) {
+      const refIdx = Math.max(0, loadedArray.length - 10);
+      const refMap = new Map(loadedArray[refIdx]![1].map(r => [r.isin, r]));
+      let pos = 0, eligible = 0;
+      for (const curRow of current) {
+        if (curRow.turnover < 50_000_000) continue;
+        const prevRow = refMap.get(curRow.isin);
+        if (prevRow && prevRow.close > 0) {
+          eligible++;
+          if (curRow.close > prevRow.close) pos++;
+        }
+      }
+      if (eligible > 0) {
+        marketBreadth = { positive10dPercent: Math.round((pos / eligible) * 1000) / 10, totalEligible: eligible };
+      }
+    }
+
     await atomicWrite(path.join(this.root, 'reduced', `${date}.json`), JSON.stringify({ settings, baseline, current, days }));
-    return { current, days, baseline, dates, missingDates: [...this.missingDates] };
+    return { current, days, baseline, dates, contextDays, contextDates, marketBreadth, missingDates: [...this.missingDates] };
   }
 
   async chartPrices(history: BhavHistory, candidates: Candidate[], count: number): Promise<Map<string, PricePoint[]>> {
@@ -292,7 +334,7 @@ export class BhavStore {
     const collect = (rows: Equity[]) => {
       for (const row of rows) series.get(row.isin)?.set(row.date, { close: row.close, high: row.high });
     };
-    for (const rows of history.days) collect(rows);
+    for (const rows of history.contextDays ?? history.days) collect(rows);
     const date = history.current[0]?.date;
     if (date && series.size) {
       const cutoff = addDays(date, -45);
@@ -314,11 +356,68 @@ export class BhavStore {
   }
 }
 
+function roundTwo(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export function computeInitialSetupScore(metrics: {
+  closeChange1dPercent: number;
+  closeLocInRange: number;
+  tightRange10dPercent: number;
+  prior5dReturnPercent: number;
+  volumeRatio20d: number;
+  turnover20dCr: number;
+  marketBreadthPercent?: number;
+}): number {
+  let score = 30;
+  if (metrics.closeLocInRange >= 0.8) score += 15;
+  else if (metrics.closeLocInRange >= 0.65) score += 8;
+  else if (metrics.closeLocInRange < 0.55) score -= 10;
+
+  if (metrics.closeChange1dPercent >= 4 && metrics.closeChange1dPercent <= 8.5) score += 12;
+  else if (metrics.closeChange1dPercent >= 3.5 && metrics.closeChange1dPercent <= 10.5) score += 6;
+  else if (metrics.closeChange1dPercent > 11) score -= 15;
+
+  if (metrics.prior5dReturnPercent <= 2) score += 15;
+  else if (metrics.prior5dReturnPercent <= 4) score += 8;
+  else if (metrics.prior5dReturnPercent >= 6) score -= 20;
+
+  if (metrics.tightRange10dPercent > 0 && metrics.tightRange10dPercent <= 11) score += 12;
+  else if (metrics.tightRange10dPercent > 0 && metrics.tightRange10dPercent <= 15) score += 6;
+  else if (metrics.tightRange10dPercent > 22) score -= 10;
+
+  if (metrics.volumeRatio20d >= 1.5 && metrics.volumeRatio20d <= 6) score += 12;
+  else if (metrics.volumeRatio20d > 6 && metrics.volumeRatio20d <= 10) score += 4;
+  else if (metrics.volumeRatio20d > 10) score -= 18;
+
+  if (metrics.turnover20dCr >= 50) score += 12;
+  else if (metrics.turnover20dCr >= 20) score += 8;
+  else if (metrics.turnover20dCr >= 10) score += 4;
+  else if (metrics.turnover20dCr < 5) score -= 12;
+
+  if (metrics.marketBreadthPercent !== undefined) {
+    if (metrics.marketBreadthPercent >= 45) score += 4;
+    else if (metrics.marketBreadthPercent < 30) score -= 6;
+  }
+  return Math.max(0, Math.min(100, Math.round(score)));
+}
+
 export function screen(
-  history: { current: Equity[]; days: Equity[][]; baseline: string; missingDates?: string[] },
+  history: {
+    current: Equity[];
+    days: Equity[][];
+    baseline: string;
+    missingDates?: string[];
+    contextDays?: Equity[][];
+    contextDates?: string[];
+    marketBreadth?: { positive10dPercent: number; totalEligible: number };
+  },
   settings: ScreeningConfig = loadScreeningConfig(),
 ): Candidate[] {
   const first = new Map(history.days[0]!.map(row => [row.isin, row]));
+  const contextDays = history.contextDays && history.contextDays.length >= history.days.length
+    ? history.contextDays
+    : history.days;
   const series = new Map<string, Equity[]>();
   for (const day of history.days) {
     for (const row of day) {
@@ -327,39 +426,107 @@ export function screen(
       series.set(row.isin, values);
     }
   }
+  const contextSeries = new Map<string, Equity[]>();
+  for (const day of contextDays) {
+    for (const row of day) {
+      const values = contextSeries.get(row.isin) ?? [];
+      values.push(row);
+      contextSeries.set(row.isin, values);
+    }
+  }
   const candidates: Candidate[] = [];
   for (const current of history.current) {
     const base = first.get(current.isin);
     if (!base || base.high <= 0 || base.low <= 0) continue;
     const samples = series.get(current.isin)!.sort((a, b) => a.date.localeCompare(b.date));
-    const prior = samples.slice(0, -1);
-    const averageVolume = prior.reduce((sum, row) => sum + row.volume, 0) / prior.length;
-    const averageTurnover = prior.reduce((sum, row) => sum + row.turnover, 0) / prior.length;
-    const returns = samples.slice(1).map((row, i) => Math.log(row.close / samples[i]!.close));
+    const contextSamples = (contextSeries.get(current.isin) ?? samples).slice().sort((a, b) => a.date.localeCompare(b.date));
+    const contextPrior = contextSamples.slice(0, -1);
+    if (contextPrior.length === 0) continue;
+    const averageVolume = contextPrior.reduce((sum, row) => sum + row.volume, 0) / contextPrior.length;
+    const averageTurnover = contextPrior.reduce((sum, row) => sum + row.turnover, 0) / contextPrior.length;
+    const returns = contextSamples.slice(1).map((row, i) => Math.log(row.close / contextSamples[i]!.close));
     if (returns.some(value => !Number.isFinite(value))) continue;
     const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
     const volatility = Math.sqrt(returns.reduce((sum, value) => sum + (value - mean) ** 2, 0) / returns.length) * Math.sqrt(252);
+
+    const lastIdx = contextSamples.length - 1;
+    const prev = lastIdx >= 1 ? contextSamples[lastIdx - 1]! : base;
+    const closeChange1dPercent = prev.close > 0 ? ((current.close - prev.close) / prev.close) * 100 : 0;
+    const dayRange = current.high - current.low;
+    const closeLocInRange = dayRange > 0 ? Math.max(0, Math.min(1, (current.close - current.low) / dayRange)) : 1;
+
+    const prior10 = contextSamples.slice(Math.max(0, lastIdx - 10), lastIdx);
+    let tightRange10dPercent = 0;
+    if (prior10.length >= 2) {
+      const maxHigh = Math.max(...prior10.map(r => r.high));
+      const minLow = Math.min(...prior10.map(r => r.low));
+      if (minLow > 0) tightRange10dPercent = roundTwo(((maxHigh - minLow) / minLow) * 100);
+    }
+
+    const prior5dReturnPercent = lastIdx >= 2 && contextSamples[Math.max(0, lastIdx - 6)]!.close > 0
+      ? roundTwo(((prev.close - contextSamples[Math.max(0, lastIdx - 6)]!.close) / contextSamples[Math.max(0, lastIdx - 6)]!.close) * 100)
+      : 0;
+    const prior20dReturnPercent = lastIdx >= 2 && contextSamples[Math.max(0, lastIdx - 21)]!.close > 0
+      ? roundTwo(((prev.close - contextSamples[Math.max(0, lastIdx - 21)]!.close) / contextSamples[Math.max(0, lastIdx - 21)]!.close) * 100)
+      : 0;
+
+    const prior20 = contextPrior.slice(-20);
+    const avgVol20 = prior20.reduce((sum, row) => sum + row.volume, 0) / prior20.length;
+    const avgTurn20 = prior20.reduce((sum, row) => sum + row.turnover, 0) / prior20.length;
+    const volumeRatio20d = avgVol20 > 0 ? roundTwo(current.volume / avgVol20) : roundTwo(current.volume / averageVolume);
+    const turnover20dCr = roundTwo((avgTurn20 > 0 ? avgTurn20 : averageTurnover) / 10_000_000);
+    const marketBreadthPercent = history.marketBreadth?.positive10dPercent;
+
     for (const group of ACTIVE_GROUPS) {
       const rule = settings[group];
       if (!withinPrice(current.close, rule)) continue;
       if (!withinTurnover(averageTurnover, rule)) continue;
-      const change = group === 'gainers'
-        ? (Math.round(current.high * 100) - Math.round(base.high * 100)) / 100
-        : (Math.round(current.low * 100) - Math.round(base.low * 100)) / 100;
-      const changePercent = change / (group === 'gainers' ? base.high : base.low) * 100;
+      const isCleanClose = rule.screenMode === 'clean_close' && group === 'gainers';
+      const change = isCleanClose
+        ? (Math.round(current.close * 100) - Math.round(prev.close * 100)) / 100
+        : group === 'gainers'
+          ? (Math.round(current.high * 100) - Math.round(base.high * 100)) / 100
+          : (Math.round(current.low * 100) - Math.round(base.low * 100)) / 100;
+      const denom = isCleanClose ? prev.close : (group === 'gainers' ? base.high : base.low);
+      if (denom <= 0) continue;
+      const changePercent = (change / denom) * 100;
       const magnitudePercent = group === 'gainers' ? changePercent : -changePercent;
       if (magnitudePercent < rule.threshold || averageVolume <= 0) continue;
+      if (rule.maxGainPercent !== undefined && magnitudePercent > rule.maxGainPercent) continue;
+      if (rule.minCloseLocInRange !== undefined && closeLocInRange < rule.minCloseLocInRange) continue;
+
+      const setupScore = isCleanClose
+        ? computeInitialSetupScore({
+          closeChange1dPercent,
+          closeLocInRange,
+          tightRange10dPercent,
+          prior5dReturnPercent,
+          volumeRatio20d,
+          turnover20dCr,
+          marketBreadthPercent,
+        })
+        : undefined;
+
       candidates.push({
         symbol: current.symbol, isin: current.isin, name: current.name, group,
         threshold: rule.threshold, minPrice: rule.minPrice, maxPrice: rule.maxPrice, price: current.close,
         change,
         changePercent,
-        baselineDate: history.baseline, asOfDate: current.date,
+        baselineDate: isCleanClose && prev.date ? prev.date : history.baseline, asOfDate: current.date,
         averageVolume, averageTurnover,
-        averageTurnoverCr: Math.round((averageTurnover / 10_000_000) * 100) / 100,
+        averageTurnoverCr: roundTwo(averageTurnover / 10_000_000),
         volumeRatio: current.volume / averageVolume,
-        volatility, observations: samples.length,
-        priceSignals: calculatePriceSignals(samples, history.days.length, history.missingDates),
+        volatility, observations: contextSamples.length,
+        closeChange1dPercent: roundTwo(closeChange1dPercent),
+        closeLocInRange: roundTwo(closeLocInRange),
+        tightRange10dPercent,
+        prior5dReturnPercent,
+        prior20dReturnPercent,
+        volumeRatio20d,
+        turnover20dCr,
+        ...(marketBreadthPercent !== undefined ? { marketBreadthPercent } : {}),
+        ...(setupScore !== undefined ? { setupScore } : {}),
+        priceSignals: calculatePriceSignals(contextSamples, contextDays.length, history.missingDates),
       });
     }
   }
@@ -368,8 +535,15 @@ export function screen(
 
 export function shortlist(candidates: Candidate[]): { gainers: Candidate[]; losers: Candidate[] } {
   const order = (group: Candidate['group']) => candidates.filter(candidate => ACTIVE_GROUPS.includes(group) && candidate.group === group)
-    .sort((a, b) => (group === 'gainers' ? b.changePercent - a.changePercent : a.changePercent - b.changePercent) ||
-      a.symbol.localeCompare(b.symbol) || a.isin.localeCompare(b.isin))
+    .sort((a, b) => {
+      if (group === 'gainers') {
+        const aScore = a.setupScore;
+        const bScore = b.setupScore;
+        if (aScore !== undefined && bScore !== undefined && bScore !== aScore) return bScore - aScore;
+        return b.changePercent - a.changePercent || a.symbol.localeCompare(b.symbol) || a.isin.localeCompare(b.isin);
+      }
+      return a.changePercent - b.changePercent || a.symbol.localeCompare(b.symbol) || a.isin.localeCompare(b.isin);
+    })
     .slice(0, SHORTLIST_SIZE);
   return { gainers: order('gainers'), losers: order('losers') };
 }

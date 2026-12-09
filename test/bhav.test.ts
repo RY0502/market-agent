@@ -4,7 +4,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { BhavStore, MissingBhavcopy, UnavailableHistory, archiveUrl, fallbackArchiveUrl, parseBhav, parseBhavDate, screen, shortlist } from '../src/bhav.js';
-import { loadScreeningConfig } from '../src/screening.js';
+import { loadProductionScreeningConfig, loadScreeningConfig } from '../src/screening.js';
 import { addDays, dateValue, monthsBefore, todayIST } from '../src/dates.js';
 import { initializeStorage, prune } from '../src/storage.js';
 import { csv, equity, secFullCsv, zipResponse } from './helpers.js';
@@ -488,4 +488,72 @@ test('parseBhav successfully parses actual NSE sample file sec_bhavdata_full_111
     }
     throw err;
   }
+});
+
+test('loadProductionScreeningConfig enforces clean_close, 10 Cr turnover, and bounded gains over legacy env', () => {
+  const prod = loadProductionScreeningConfig({
+    LOOKBACK_DAYS: '1',
+    GAINERS_INCREASE_PCT: '5',
+    GAINERS_MIN_TURNOVER_CR: '5',
+    GAINERS_MIN_PRICE: '400',
+    GAINERS_MAX_PRICE: '2000',
+  });
+  assert.equal(prod.gainers.screenMode, 'clean_close');
+  assert.equal(prod.gainers.threshold, 3.5);
+  assert.equal(prod.gainers.maxGainPercent, 10.5);
+  assert.equal(prod.gainers.minCloseLocInRange, 0.55);
+  assert.equal(prod.gainers.minTurnoverCr, 10);
+});
+
+test('clean_close screen uses contextDays for non-zero volatility, filters faded/parabolic moves, and ranks by setupScore', () => {
+  const dates = Array.from({ length: 12 }, (_, i) => `2026-11-${String(10 + i).padStart(2, '0')}`);
+  const contextDays = dates.slice(0, 11).map((d, idx) => [
+    // CLEAN: flat tight base ~500, 15 Cr turnover, then clean +6% close near top of range on final day
+    equity({ symbol: 'CLEAN', isin: 'INE001C01001', date: d, close: 500 + (idx % 2 === 0 ? 2 : -2), high: 505, low: 495, volume: 300_000, turnover: 150_000_000 }),
+    // FADED: closes in bottom 20% of range (long upper wick trap)
+    equity({ symbol: 'FADED', isin: 'INE002F01001', date: d, close: 500, high: 505, low: 495, volume: 300_000, turnover: 150_000_000 }),
+    // PARABOLIC: > 10.5% blowoff day
+    equity({ symbol: 'PARAB', isin: 'INE003P01001', date: d, close: 500, high: 505, low: 495, volume: 300_000, turnover: 150_000_000 }),
+    // EXTENDED: already surged +9% in prior 5 days, today +8% on mania volume (lower setupScore than CLEAN)
+    equity({ symbol: 'EXTND', isin: 'INE004E01001', date: d, close: idx < 5 ? 500 : idx === 10 ? 545 : 510 + (idx - 5) * 7, high: 550, low: 500, volume: 300_000, turnover: 150_000_000 }),
+  ]);
+  const lastDate = dates[11]!;
+  const current = [
+    equity({ symbol: 'CLEAN', isin: 'INE001C01001', date: lastDate, close: 530, high: 534, low: 502, volume: 900_000, turnover: 477_000_000 }),
+    equity({ symbol: 'FADED', isin: 'INE002F01001', date: lastDate, close: 525, high: 580, low: 510, volume: 900_000, turnover: 472_000_000 }),
+    equity({ symbol: 'PARAB', isin: 'INE003P01001', date: lastDate, close: 575, high: 580, low: 500, volume: 900_000, turnover: 517_000_000 }),
+    equity({ symbol: 'EXTND', isin: 'INE004E01001', date: lastDate, close: 588.6, high: 595, low: 550, volume: 4_000_000, turnover: 2_350_000_000 }),
+  ];
+  contextDays.push(current);
+
+  const settings = loadProductionScreeningConfig({
+    LOOKBACK_DAYS: '1',
+    GAINERS_INCREASE_PCT: '5',
+    GAINERS_MIN_TURNOVER_CR: '5',
+  });
+  const candidates = screen({
+    current,
+    days: [contextDays[10]!, current],
+    baseline: dates[10]!,
+    contextDays,
+    contextDates: dates,
+    marketBreadth: { positive10dPercent: 58.5, totalEligible: 400 },
+  }, settings);
+
+  const symbols = candidates.map(c => c.symbol);
+  assert.ok(symbols.includes('CLEAN'));
+  assert.ok(symbols.includes('EXTND'));
+  assert.ok(!symbols.includes('FADED'), 'Faded closeLoc < 0.55 must be filtered');
+  assert.ok(!symbols.includes('PARAB'), 'Parabolic > 10.5% blowoff must be filtered');
+
+  const clean = candidates.find(c => c.symbol === 'CLEAN')!;
+  const extnd = candidates.find(c => c.symbol === 'EXTND')!;
+  assert.ok(clean.volatility > 0, 'contextDays must eliminate LOOKBACK_DAYS=1 zero volatility bug');
+  assert.equal(clean.observations, 12);
+  assert.equal(clean.marketBreadthPercent, 58.5);
+  assert.ok((clean.closeLocInRange ?? 0) > 0.85);
+  assert.ok((clean.setupScore ?? 0) > (extnd.setupScore ?? 0), 'Fresh tight base CLEAN must outscore already-extended EXTND');
+
+  const ordered = shortlist(candidates);
+  assert.equal(ordered.gainers[0]!.symbol, 'CLEAN');
 });

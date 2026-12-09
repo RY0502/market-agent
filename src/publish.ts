@@ -11,23 +11,34 @@ export function hasShortTermGainPotential(stock: RankedStock): boolean {
   if (stock.candidate.group !== 'gainers') return false;
   const assessment = stock.research.assessment;
   const prob = assessment.profitProbability;
-  if (!prob) return false;
+  if (!prob || prob === 'low') return false;
 
   const risk = stock.riskScore ?? assessment.fundamentalRisk;
-  const peValue = assessment.pe?.value ?? stock.candidate.nse?.pe?.value ?? stock.candidate.nse?.adjustedPe ?? null;
-  const turnoverCr = stock.candidate.averageTurnoverCr ?? (stock.candidate.averageTurnover / 10_000_000);
+  if (risk === null) return false;
+  const candidate = stock.candidate;
+  const peValue = assessment.pe?.value ?? candidate.nse?.pe?.value ?? candidate.nse?.adjustedPe ?? null;
+  const turnoverCr = candidate.turnover20dCr ?? candidate.averageTurnoverCr ?? (candidate.averageTurnover / 10_000_000);
 
-  // Valuation froth check (P/E > 70 is penalized/rejected for safe short-term gain)
-  if (peValue !== null && peValue > 70) return false;
+  // Hard anti-trap guards: block exhausted runners, climax volume spikes, repeat chases, faded closes, and negative Milvus track records
+  if ((candidate.prior5dReturnPercent ?? 0) >= 6) return false;
+  if ((candidate.volumeRatio20d ?? candidate.volumeRatio ?? 0) > 10) return false;
+  if ((candidate.recentRepeatCount ?? 0) > 0) return false;
+  if (candidate.closeLocInRange !== undefined && candidate.closeLocInRange < 0.55) return false;
+  if ((candidate.negativeInsightFortified ?? 0) > (candidate.insightFortified ?? 0) && prob !== 'high') return false;
 
-  // 1. High conviction: 'high' profit probability with reasonable fundamental & volatility risk (<= 50)
+  // 1. High conviction: strong catalyst/brand leader with controlled risk (no P/E > 70 compounder ban)
   if (prob === 'high') {
-    return risk !== null && risk <= 50;
+    return risk <= 50 && (candidate.turnover20dCr === undefined || turnoverCr >= 10);
   }
 
-  // 2. Medium conviction: 'medium' profit probability requires low risk (<= 40) AND healthy liquidity (turnover >= 5 Cr)
+  // 2. Selective Medium conviction: requires tight-base clean breakout + institutional >= 10 Cr liquidity
   if (prob === 'medium') {
-    return risk !== null && risk <= 40 && turnoverCr >= 5;
+    if (risk > 42 || turnoverCr < 10) return false;
+    if (candidate.closeLocInRange !== undefined && candidate.closeLocInRange < 0.60) return false;
+    if ((candidate.prior5dReturnPercent ?? 0) >= 4) return false;
+    if (candidate.tightRange10dPercent !== undefined && candidate.tightRange10dPercent > 15) return false;
+    if (peValue !== null && peValue > 0 && peValue < 25 && turnoverCr < 20) return false;
+    return true;
   }
 
   return false;

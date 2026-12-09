@@ -62,12 +62,14 @@ Frame all findings, reasons, and risks in clear, intuitive, layman-friendly lang
 can easily understand the business reasons behind the move, what could go wrong, and what the risks are.
 
 Empirical Short-Term Price Guidance & Monthly Trend Alignment:
-1. For short-term predictions (next trading week): Refer strictly to short-term price movement facts from Milvus
-(derived directly from historical bhavcopy data files). Use proven short-term follow-through vs. breakout failures
-as empirical ground truth to guide profitProbability and assess short-term gain potential.
-2. For monthly trend profiles (30-day positional horizon): Refer to monthly facts from Milvus (institutional
-compounders, brand moats, secular tailwinds vs. cyclical down-cycles). Use this to assess whether a stock can
-sustain a multi-week trend or is at risk of operator distribution and exhaustion.`;
+1. For short-term predictions (next trading week, +5% target): Refer strictly to short-term price movement facts from Milvus
+(derived directly from historical bhavcopy data files) and clean-close breakout signals: strong close location (>= 0.65),
+tight prior 10-day consolidation (<= 14%), non-extended prior 5-day return (< 5%), and healthy institutional volume (1.5x-6x).
+Reject parabolic volume spikes (> 10x) and already extended multi-day runners (>= 6% over prior 5 days) as bull traps.
+2. For monthly trend profiles (30-day positional horizon, +10% target): Refer to monthly facts from Milvus (institutional
+compounders, brand moats, secular tailwinds vs. cyclical down-cycles). Established growth compounders (even at P/E 45-85+)
+with durable moats and institutional liquidity frequently outperform low-P/E (< 25) cyclical value traps over 1-month holds.
+Always check recent news for block-deal/PE promoter exits, ASM/GSM exchange surveillance, QIP dilution, or YoY earnings contraction.`;
 
 export function isPausedMetricSearch(query: string): boolean {
   return /\b(?:P\/?E|price[- ]to[- ]earnings|market\s*cap(?:italization|italisation)?|debt\s*(?:\/|to|-to-)\s*equity|earnings[- ]growth|corporate[- ]actions?|quote\s*(?:timestamp|time)|(?:live|current|latest)\s+(?:(?:stock|share)\s+)?(?:prices?|quotes?)|(?:stock|share)\s+prices?)\b/i.test(query);

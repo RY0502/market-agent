@@ -38,25 +38,35 @@ test('publication payload contains only display columns, never reasons or metada
   const lowStock = { ...stock(), research: research('EXAMPLE', { profitProbability: 'low' }) };
   assert.equal(publicationRow(lowStock, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
 
-  const frothStock = {
+  // High-PE growth compounder with 'high' conviction is NO LONGER banned by legacy PE > 70 heuristic
+  const highPeCompounder = {
     ...stock(),
     research: research('EXAMPLE', { pe: { value: 85, source: { url: 'https://example.org', excerpt: 'PE 85' } } }),
   };
-  assert.equal(publicationRow(frothStock, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+  assert.equal(publicationRow(highPeCompounder, '2026-10-27T12:00:00Z').short_term_gain_potential, true);
 
+  // Medium requires >= 10 Cr 20d turnover, healthy P/E (or >= 20 Cr turnover) & clean tight-base setup
   const medLowRiskHighTurnover = {
+    ...stock(),
+    research: research('EXAMPLE', { profitProbability: 'medium', pe: { value: 45, source: { url: 'https://example.org', excerpt: 'PE 45' } } }),
+    riskScore: 35,
+    candidate: { ...stock().candidate, averageTurnover: 120_000_000, closeLocInRange: 0.8, prior5dReturnPercent: 1.5, tightRange10dPercent: 10 },
+  };
+  assert.equal(publicationRow(medLowRiskHighTurnover, '2026-10-27T12:00:00Z').short_term_gain_potential, true);
+
+  const med6CrBelow10Cr = {
     ...stock(),
     research: research('EXAMPLE', { profitProbability: 'medium' }),
     riskScore: 35,
-    candidate: { ...stock().candidate, averageTurnover: 60_000_000 },
+    candidate: { ...stock().candidate, averageTurnover: 60_000_000 }, // 6 Cr < 10 Cr
   };
-  assert.equal(publicationRow(medLowRiskHighTurnover, '2026-10-27T12:00:00Z').short_term_gain_potential, true);
+  assert.equal(publicationRow(med6CrBelow10Cr, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
 
   const medHighRisk = {
     ...stock(),
     research: research('EXAMPLE', { profitProbability: 'medium' }),
     riskScore: 48,
-    candidate: { ...stock().candidate, averageTurnover: 60_000_000 },
+    candidate: { ...stock().candidate, averageTurnover: 120_000_000 },
   };
   assert.equal(publicationRow(medHighRisk, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
 
@@ -64,9 +74,36 @@ test('publication payload contains only display columns, never reasons or metada
     ...stock(),
     research: research('EXAMPLE', { profitProbability: 'medium' }),
     riskScore: 30,
-    candidate: { ...stock().candidate, averageTurnover: 20_000_000 }, // 2 Cr < 5 Cr
+    candidate: { ...stock().candidate, averageTurnover: 20_000_000 }, // 2 Cr < 10 Cr
   };
   assert.equal(publicationRow(medIlliquid, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+
+  // Anti-trap guards block extended runners, mania volume spikes, faded closes, repeat alerts, and low-PE value traps
+  const extendedRunner = {
+    ...stock(),
+    candidate: { ...stock().candidate, prior5dReturnPercent: 7.5 },
+  };
+  assert.equal(publicationRow(extendedRunner, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+
+  const maniaVolume = {
+    ...stock(),
+    candidate: { ...stock().candidate, volumeRatio20d: 12.5 },
+  };
+  assert.equal(publicationRow(maniaVolume, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+
+  const repeatAlert = {
+    ...stock(),
+    candidate: { ...stock().candidate, recentRepeatCount: 1 },
+  };
+  assert.equal(publicationRow(repeatAlert, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+
+  const medLowPeTrap = {
+    ...stock(),
+    research: research('EXAMPLE', { profitProbability: 'medium', pe: { value: 18, source: { url: 'https://example.org', excerpt: 'PE 18' } } }),
+    riskScore: 30,
+    candidate: { ...stock().candidate, averageTurnover: 120_000_000, closeLocInRange: 0.8 },
+  };
+  assert.equal(publicationRow(medLowPeTrap, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
 
   const loserStock = { ...stock(), candidate: { ...stock().candidate, group: 'losers' as const } };
   assert.equal(publicationRow(loserStock, '2026-10-27T12:00:00Z').short_term_gain_potential, false);

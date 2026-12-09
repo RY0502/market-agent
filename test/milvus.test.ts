@@ -175,3 +175,53 @@ test('MilvusService supports term-based filtering for short_term and monthly fac
   assert.equal(mt.id, '302');
   assert.equal(mt.term, 'monthly');
 });
+
+test('MilvusService searchBySymbol unwraps $meta, enforces exact CSV token match, and insertInsight persists outcome', async () => {
+  let capturedFilter = '';
+  let capturedInsert: any = null;
+  const mockClient: any = {
+    hasCollection: async () => ({ value: true }),
+    loadCollectionSync: async () => {},
+    query: async (params: any) => {
+      capturedFilter = params.filter;
+      return {
+        data: [
+          {
+            id: 11,
+            $meta: {
+              text: 'TATAMOTORS missed target',
+              category: 'Short-Term Price Movement Fact',
+              term: 'short_term',
+              outcome: 'negative',
+              fortification_count: 1,
+              last_observed_date: '2026-11-18',
+              example_stocks: 'TATAMOTORS',
+            },
+          },
+          {
+            id: 12,
+            text: 'TATA achieved +6% gain',
+            category: 'Short-Term Price Movement Fact',
+            term: 'short_term',
+            outcome: 'positive',
+            fortification_count: 2,
+            last_observed_date: '2026-11-20',
+            example_stocks: 'BEL, TATA',
+          },
+        ],
+      };
+    },
+    insert: async (params: any) => { capturedInsert = params; },
+  };
+
+  const service = new MilvusService({ client: mockClient, similarityThreshold: 0.5 });
+  const matches = await service.searchBySymbol('TATA', 'short_term');
+  assert.match(capturedFilter, /term == "short_term"/);
+  assert.equal(matches.length, 1, 'Must match exact token TATA and exclude TATAMOTORS');
+  assert.equal(matches[0]!.id, 12);
+  assert.equal(matches[0]!.outcome, 'positive');
+
+  await service.insertInsight(Array(2048).fill(0.1), 'Test', 'Cat', '2026-11-21', 'BEL', 'short_term', 'negative');
+  assert.equal(capturedInsert.data[0].outcome, 'negative');
+  assert.equal(capturedInsert.data[0].term, 'short_term');
+});

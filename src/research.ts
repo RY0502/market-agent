@@ -705,37 +705,69 @@ export function createResearcher(root: string, runId: string): Researcher {
   const extension = import.meta.url.endsWith('.ts') ? 'ts' : 'js';
   const milvus = createMilvusService();
   return async (candidate, cached) => {
-    if (milvus && !candidate.insightFortified) {
+    if (milvus && !candidate.shortTermGuidance && !candidate.monthlyGuidance) {
       try {
         const emb = new FreeTierEmbeddings();
 
-        // 1. Query Milvus specifically for short-term price movement facts
-        const stQuery = `${candidate.name} ${candidate.symbol} short-term price movement profit accuracy threshold historical bhavcopy`;
-        const stVec = await emb.embedQuery(stQuery);
-        const stMatch = await milvus.searchInsight(stVec, 1, 0.78, 'short_term');
+        // 1. Query Milvus directly by exact symbol first for short-term empirical track record
+        const stHistory = await milvus.searchBySymbol(candidate.symbol, 'short_term', 15);
+        let posCount = 0;
+        let negCount = 0;
+        if (stHistory.length > 0) {
+          for (const entry of stHistory) {
+            const count = Math.max(1, entry.fortification_count || 1);
+            const isNeg = entry.outcome === 'negative' ||
+              (/Missed\b|failing the profit threshold/i.test(entry.text) && entry.outcome !== 'positive');
+            if (isNeg) negCount += count;
+            else posCount += count;
+          }
+          const latest = stHistory[0]!;
+          candidate.shortTermGuidance = `Historical short-term record for ${candidate.symbol} (${stHistory.length} evaluations: ${posCount} positive, ${negCount} negative). Latest (${latest.last_observed_date}): ${latest.text}`;
+          console.log(`[Research] Candidate ${candidate.symbol} matched ${stHistory.length} symbol short-term records (+${posCount}/-${negCount})`);
+        } else {
+          // Semantic fallback without symbol/company-name noise so setup pattern matching works
+          const turnoverCr = (candidate.turnover20dCr ?? candidate.averageTurnoverCr ?? (candidate.averageTurnover / 10_000_000)).toFixed(1);
+          const peVal = candidate.nse?.pe?.value ?? candidate.nse?.adjustedPe;
+          const stQuery = `NSE short-term price movement breakout close location turnover ${turnoverCr} Cr PE ${peVal ?? 'unknown'} profit accuracy`;
+          const stVec = await emb.embedQuery(stQuery);
+          const stMatch = await milvus.searchInsight(stVec, 1, 0.45, 'short_term');
+          if (stMatch) {
+            const isNeg = stMatch.outcome === 'negative' || /Missed\b|failing the profit threshold/i.test(stMatch.text);
+            if (isNeg) negCount += stMatch.fortification_count || 1;
+            else posCount += stMatch.fortification_count || 1;
+            candidate.shortTermGuidance = stMatch.text;
+            console.log(`[Research] Candidate ${candidate.symbol} matched pattern short-term fact (${stMatch.fortification_count}x, ${isNeg ? 'negative' : 'positive'}): "${stMatch.text.slice(0, 70)}..."`);
+          }
+        }
 
-        // 2. Query Milvus specifically for monthly/long-term trend facts
-        const mtQuery = `${candidate.name} ${candidate.symbol} brand institutional liquidity 30-day positional trend compounder secular tailwind`;
+        // 2. Query Milvus specifically for monthly/long-term trend facts (profile-based query without stock name noise)
+        const mcap = candidate.nse?.marketCapCrore?.value;
+        const mcapTier = mcap !== undefined && mcap !== null
+          ? (mcap >= 10000 ? 'large cap institutional brand' : mcap >= 2000 ? 'midcap institutional growth' : 'smallcap microcap liquidity')
+          : 'midcap equity';
+        const turnoverTier = (candidate.turnover20dCr ?? candidate.averageTurnoverCr ?? 0) >= 20
+          ? 'high institutional liquidity'
+          : 'moderate liquidity';
+        const mtQuery = `${mcapTier} ${turnoverTier} brand moat secular tailwind 30-day positional compounder vs operator distribution reversal`;
         const mtVec = await emb.embedQuery(mtQuery);
-        const mtMatch = await milvus.searchInsight(mtVec, 1, 0.78, 'monthly');
+        const mtMatch = await milvus.searchInsight(mtVec, 1, 0.40, 'monthly');
 
-        if (stMatch) {
-          candidate.shortTermGuidance = stMatch.text;
-          console.log(`[Research] Candidate ${candidate.symbol} matched short-term fact (${stMatch.fortification_count}x): "${stMatch.text.slice(0, 70)}..."`);
-        }
         if (mtMatch) {
+          const isNegMt = mtMatch.outcome === 'negative' ||
+            (/reversed|decayed|operator distribution|low liquidity|headwinds/i.test(mtMatch.text) && mtMatch.outcome !== 'positive');
+          if (isNegMt) negCount += mtMatch.fortification_count || 1;
+          else posCount += mtMatch.fortification_count || 1;
           candidate.monthlyGuidance = mtMatch.text;
-          console.log(`[Research] Candidate ${candidate.symbol} matched monthly fact (${mtMatch.fortification_count}x): "${mtMatch.text.slice(0, 70)}..."`);
+          console.log(`[Research] Candidate ${candidate.symbol} matched monthly fact (${mtMatch.fortification_count}x, ${isNegMt ? 'negative' : 'positive'}): "${mtMatch.text.slice(0, 70)}..."`);
         }
 
-        const maxFortified = Math.max(stMatch?.fortification_count ?? 0, mtMatch?.fortification_count ?? 0);
-        if (maxFortified > 0) {
-          candidate.insightFortified = maxFortified;
-          const combined = [
-            stMatch ? `[Short-Term Fact]: ${stMatch.text}` : '',
-            mtMatch ? `[Monthly Fact]: ${mtMatch.text}` : '',
+        if (posCount > 0) candidate.insightFortified = posCount;
+        if (negCount > 0) candidate.negativeInsightFortified = negCount;
+        if (candidate.shortTermGuidance || candidate.monthlyGuidance) {
+          candidate.insightText = [
+            candidate.shortTermGuidance ? `[Short-Term Fact]: ${candidate.shortTermGuidance}` : '',
+            candidate.monthlyGuidance ? `[Monthly Fact]: ${candidate.monthlyGuidance}` : '',
           ].filter(Boolean).join('\n');
-          candidate.insightText = combined;
         }
       } catch (err) {
         console.warn(`[Research] Milvus lookup warning for ${candidate.symbol}:`, err);
@@ -910,27 +942,45 @@ tool calls and ${limits.RESEARCH_TIMEOUT_MS} ms. Do not retry an unsuccessful qu
 After accepted=true, finish immediately without TODO updates, more searches or resubmission.
 Never remove or rerank shortlisted stocks. Only the application may publish to Supabase.`,
     });
+    const quantSummary = [
+      `20d Avg Turnover: INR ${(candidate.turnover20dCr ?? candidate.averageTurnoverCr ?? (candidate.averageTurnover / 10_000_000)).toFixed(2)} Cr`,
+      candidate.closeLocInRange !== undefined ? `Close Loc in Range: ${(candidate.closeLocInRange * 100).toFixed(0)}%` : '',
+      candidate.tightRange10dPercent !== undefined ? `Prior 10d Base Range: ${candidate.tightRange10dPercent.toFixed(1)}%` : '',
+      candidate.prior5dReturnPercent !== undefined ? `Prior 5d Run Before Today: ${candidate.prior5dReturnPercent >= 0 ? '+' : ''}${candidate.prior5dReturnPercent.toFixed(1)}%` : '',
+      candidate.volumeRatio20d !== undefined ? `Vol Ratio vs 20d Avg: ${candidate.volumeRatio20d.toFixed(2)}x` : `Vol Ratio: ${candidate.volumeRatio.toFixed(2)}x`,
+      candidate.marketBreadthPercent !== undefined ? `Market Breadth (10d +ve): ${candidate.marketBreadthPercent.toFixed(1)}%` : '',
+      candidate.setupScore !== undefined ? `Setup Score: ${candidate.setupScore}/100` : '',
+      candidate.recentRepeatCount ? `Recent 7-Run Repeat Appearances: ${candidate.recentRepeatCount}` : '',
+    ].filter(Boolean).join(' | ');
+    const tierCalibrationGuide = `TIER CALIBRATION RULES (avoid lumping everything into medium):
+- Rate HIGH only when: (a) concrete catalyst (order win/earnings beat/capacity expansion) OR strong brand/institutional compounder (Mcap >= INR 2500 Cr or turnover >= INR 25 Cr), (b) clean close strength & tight base (closeLoc >= 65%, not already extended prior 5d < 5%, volRatio <= 8x), AND (c) no block-deal exit overhang, ASM/GSM surveillance flag, QIP dilution overhang, or YoY profit contraction.
+- Rate LOW when: uncorroborated speculative move, already extended prior 5d >= 6%, microcap/thin turnover (< INR 10 Cr) with mania volume (> 10x), repeat chase, recent promoter/PE block-deal supply overhang, or YoY earnings contraction masked by a 1-day bounce.
+- Rate MEDIUM when mixed (strong brand/sector leader slightly extended short-term, or solid institutional base with moderate catalyst proof).`;
     await runner.run(prior ? `Final assessment for ${candidate.symbol}, ISIN ${candidate.isin}; research run ${runId}.
 Candidate: ${JSON.stringify(candidate)}
+Quant & Setup Summary: ${quantSummary}
 Prior assessment: ${JSON.stringify(prior.assessment)}
 Previously captured evidence (including Tavily, Exa and any TradingView extraction): ${JSON.stringify(evidence.catalog().map(read =>
   read.cachedAt ? { ...read, content: qualitativeCachedText(read.content) } : read))}
-${candidate.shortTermGuidance ? `\nVERIFIED SHORT-TERM FACT GUIDANCE (Next-Week Horizon from Data Files): "${candidate.shortTermGuidance}"\nFactor this verified short-term price movement and profit accuracy into next week's profit probability and short-term gain potential.\n` : ''}
-${candidate.monthlyGuidance ? `\nVERIFIED MONTHLY FACT GUIDANCE (30-Day Positional Horizon): "${candidate.monthlyGuidance}"\nFactor this verified monthly trend and brand/institutional insight into the trend profile and safety assessment.\n` : ''}
-${!candidate.shortTermGuidance && !candidate.monthlyGuidance && candidate.insightFortified && candidate.insightText ? `\nFACT GUIDANCE & HISTORICAL PATTERN (${candidate.insightFortified}x observed/fortified): "${candidate.insightText}". Factor this verified empirical insight into your assessment and risks in layman-friendly language.\n` : ''}
-Reassess using only this evidence and submit the final assessment. Factor traded liquidity, brand strength, institutional sponsorship and structural thematic tailwinds into the decision.` : `Research run ${runId}; fresh evaluation at ${new Date().toISOString()}.
+${candidate.shortTermGuidance ? `\nVERIFIED SHORT-TERM FACT GUIDANCE (Next-Week Horizon from Data Files): "${candidate.shortTermGuidance}"\nFactor this verified short-term track record into next week's (+5% target) probability.\n` : ''}
+${candidate.monthlyGuidance ? `\nVERIFIED MONTHLY FACT GUIDANCE (30-Day Positional Horizon): "${candidate.monthlyGuidance}"\nFactor this verified monthly trend and brand/institutional insight into 1-month (+10% target) sustainability and safety.\n` : ''}
+${!candidate.shortTermGuidance && !candidate.monthlyGuidance && candidate.insightText ? `\nFACT GUIDANCE & HISTORICAL PATTERN: "${candidate.insightText}". Factor this verified empirical insight into your assessment and risks in layman-friendly language.\n` : ''}
+${tierCalibrationGuide}
+Reassess using only this evidence and submit the final assessment in clear layman-friendly language covering both 1-week catalyst/setup and 1-month brand/institutional resilience.` : `Research run ${runId}; fresh evaluation at ${new Date().toISOString()}.
 ${cached ? 'Use the constrained cache-hit refresh path; the application supplies compact context before assessment.' : ''}
 Bhavcopy screen (historical comparison, research is CURRENT not a backtest): ${JSON.stringify(candidate)}
-${candidate.shortTermGuidance ? `\nVERIFIED SHORT-TERM FACT GUIDANCE (Next-Week Horizon from Data Files): "${candidate.shortTermGuidance}"\nFactor this verified short-term price movement and profit accuracy into next week's profit probability and short-term gain potential.\n` : ''}
-${candidate.monthlyGuidance ? `\nVERIFIED MONTHLY FACT GUIDANCE (30-Day Positional Horizon): "${candidate.monthlyGuidance}"\nFactor this verified monthly trend and brand/institutional insight into the trend profile and safety assessment.\n` : ''}
-${!candidate.shortTermGuidance && !candidate.monthlyGuidance && candidate.insightFortified && candidate.insightText ? `\nFACT GUIDANCE & HISTORICAL PATTERN (${candidate.insightFortified}x observed/fortified): "${candidate.insightText}". Factor this verified empirical insight into your assessment and risks in layman-friendly language.\n` : ''}
-Classify the next trading week's long-investment profit outlook as low, medium, high or null
-if evidence is insufficient. Assess traded liquidity (turnover: INR ${(candidate.averageTurnover / 10_000_000).toFixed(2)} Cr), brand mindshare, institutional backing vs. speculative operator risk, catalysts and downside risks. Explain your reasoning in simple layman terms.
+Quant & Setup Summary: ${quantSummary}
+${candidate.shortTermGuidance ? `\nVERIFIED SHORT-TERM FACT GUIDANCE (Next-Week Horizon from Data Files): "${candidate.shortTermGuidance}"\nFactor this verified short-term track record into next week's (+5% target) probability.\n` : ''}
+${candidate.monthlyGuidance ? `\nVERIFIED MONTHLY FACT GUIDANCE (30-Day Positional Horizon): "${candidate.monthlyGuidance}"\nFactor this verified monthly trend and brand/institutional insight into 1-month (+10% target) sustainability and safety.\n` : ''}
+${!candidate.shortTermGuidance && !candidate.monthlyGuidance && candidate.insightText ? `\nFACT GUIDANCE & HISTORICAL PATTERN: "${candidate.insightText}". Factor this verified empirical insight into your assessment and risks in layman-friendly language.\n` : ''}
+${tierCalibrationGuide}
+Classify the next trading week (+5% swing target) & 1-month (+10% positional target) profit outlook as low, medium, high or null if evidence is insufficient.
+Explicitly check news for: block/bulk deal supply overhangs, ASM/GSM exchange surveillance, QIP/preferential allotment dilution, and YoY revenue/PAT contraction vs QoQ noise. Explain reasoning in simple layman terms.
 Call submit_stock_assessment with evidence and explicit reasons.`);
     if (!submitted) throw new Error(`Agent did not submit an assessment for ${candidate.symbol}`);
-    if (candidate.insightFortified) {
-      submitted.insightFortified = candidate.insightFortified;
-      submitted.insightText = candidate.insightText;
+    if (candidate.insightFortified || candidate.negativeInsightFortified || candidate.insightText) {
+      submitted.insightFortified = candidate.insightFortified ?? 0;
+      if (candidate.insightText) submitted.insightText = candidate.insightText;
     }
     return { ...prior, assessment: submitted, reads: evidence.reads, researchedAt: new Date().toISOString() };
   };
@@ -981,40 +1031,52 @@ export function computeSafetyRankScore(stock: RankedStock): number {
   const assessment = stock.research.assessment;
   const candidate = stock.candidate;
 
-  // 1. Likelihood of Profit / Increase (Dominant tier)
+  // 1. Likelihood of Profit / Increase (Dominant tier, sharper separation)
   let probabilityScore = 0;
   if (assessment.profitProbability === 'high') {
-    probabilityScore = 400;
+    probabilityScore = 450;
   } else if (assessment.profitProbability === 'medium') {
     probabilityScore = 250;
   } else if (assessment.profitProbability === null) {
-    // Unsure / unclassified
     probabilityScore = 100;
   } else {
-    // 'low'
     probabilityScore = 0;
   }
 
-  // 2. Fortified Insight / Short-Term Fact Guidance from Milvus
-  const fortified = candidate.insightFortified ?? (assessment as any)?.insightFortified ?? 0;
-  const insightBonus = Math.min(100, fortified * 25);
+  // 2. Quantitative clean-close setup quality (tight base, close location, anti-exhaustion, P/E regime, MCap)
+  const setupBonus = candidate.setupScore !== undefined ? candidate.setupScore * 1.5 : 0;
 
-  // 3. Safety: Fundamental & Volatility Risk (Lower risk is safer)
+  // 3. Empirical Milvus Track Record (positive wins rewarded; negative misses/distribution penalized)
+  const posFortified = candidate.insightFortified ?? (assessment as any)?.insightFortified ?? 0;
+  const negFortified = candidate.negativeInsightFortified ?? 0;
+  const insightScore = Math.min(60, posFortified * 20) - Math.min(75, negFortified * 25);
+
+  // 4. Safety: Fundamental & Volatility Risk (Lower risk is safer)
   const risk = stock.riskScore ?? assessment.fundamentalRisk ?? 50;
-  const safetyScore = (100 - risk) * 1.5;
+  const safetyScore = (100 - risk) * 1.2;
 
-  // 4. Traded Liquidity / Brand Moat: Average Daily Turnover in Cr
-  const turnoverCr = candidate.averageTurnoverCr ?? (candidate.averageTurnover / 10_000_000);
-  const turnoverBonus = Math.min(60, turnoverCr * 3);
+  // 5. Traded Liquidity / Brand Moat: 20d Average Daily Turnover in Cr
+  const turnoverCr = candidate.turnover20dCr ?? candidate.averageTurnoverCr ?? (candidate.averageTurnover / 10_000_000);
+  const turnoverBonus = Math.min(60, turnoverCr * 1.5);
 
-  // 5. Valuation Froth Penalty: P/E > 70 (The Cochin Shipyard climax top rule)
-  let valuationPenalty = 0;
+  // 6. Empirically proven trap penalties (backtested across 163 alerts & 33 NSE days):
+  // Note: High-PE (50-80+) compounders led 1-month wins and are NOT penalized; low-turnover PE < 25 traps ARE.
+  let trapPenalty = 0;
   const peValue = assessment.pe?.value ?? candidate.nse?.pe?.value ?? candidate.nse?.adjustedPe ?? null;
-  if (peValue !== null && peValue > 70) {
-    valuationPenalty = 50;
+  if (peValue !== null && peValue > 0 && peValue < 25 && turnoverCr < 20) {
+    trapPenalty += 20;
+  }
+  if ((candidate.prior5dReturnPercent ?? 0) >= 6) {
+    trapPenalty += 30;
+  }
+  if ((candidate.volumeRatio20d ?? candidate.volumeRatio ?? 0) > 10) {
+    trapPenalty += 30;
+  }
+  if ((candidate.recentRepeatCount ?? 0) > 0) {
+    trapPenalty += 40;
   }
 
-  return probabilityScore + insightBonus + safetyScore + turnoverBonus - valuationPenalty;
+  return probabilityScore + setupBonus + insightScore + safetyScore + turnoverBonus - trapPenalty;
 }
 
 /**

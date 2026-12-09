@@ -10,6 +10,7 @@ export interface MarketInsight {
   vector?: number[];
   score?: number;
   term?: 'short_term' | 'monthly' | string;
+  outcome?: 'positive' | 'negative' | string;
 }
 
 export interface MilvusServiceConfig {
@@ -83,12 +84,14 @@ export class MilvusService {
   ): Promise<MarketInsight | null> {
     try {
       await this.initialize();
-      const limit = term ? Math.max(topK, 5) : topK;
+      const limit = term ? Math.max(topK, 10) : topK;
+      const filter = term ? `term == "${term}"` : undefined;
       const searchRes = await this.client.search({
         collection_name: this.collectionName,
         data: [embedding],
         limit,
-        output_fields: ['id', 'vector', 'text', 'category', 'fortification_count', 'last_observed_date', 'example_stocks', 'term'],
+        ...(filter ? { filter } : {}),
+        output_fields: ['id', 'vector', 'text', 'category', 'fortification_count', 'last_observed_date', 'example_stocks', 'term', 'outcome'],
         consistency_level: ConsistencyLevelEnum.Strong,
       });
 
@@ -97,7 +100,7 @@ export class MilvusService {
       const rawList: any[] = Array.isArray(results[0]) ? results[0] : results;
       if (!rawList.length) return null;
 
-      // Filter by term if requested
+      // Filter by term if requested (also serves as fallback when mocked search ignores scalar filters)
       let candidateMatches = rawList;
       if (term) {
         candidateMatches = rawList.filter(item => {
@@ -122,6 +125,7 @@ export class MilvusService {
         text: String(top.text ?? ''),
         category: String(top.category ?? 'General'),
         term: (top.term as any) || (term ?? 'short_term'),
+        ...(top.outcome ? { outcome: String(top.outcome) } : {}),
         fortification_count: Number(top.fortification_count ?? 1),
         last_observed_date: String(top.last_observed_date ?? ''),
         example_stocks: String(top.example_stocks ?? ''),
@@ -134,6 +138,48 @@ export class MilvusService {
     }
   }
 
+  async searchBySymbol(symbol: string, term?: 'short_term' | 'monthly', limit = 25): Promise<MarketInsight[]> {
+    const safeSymbol = symbol.trim().toUpperCase().replace(/[^A-Z0-9._&-]/g, '');
+    if (!safeSymbol || typeof this.client.query !== 'function') return [];
+    try {
+      await this.initialize();
+      const symbolClause = `example_stocks like "%${safeSymbol}%"`;
+      const filter = term ? `term == "${term}" && ${symbolClause}` : symbolClause;
+      const res = await this.client.query({
+        collection_name: this.collectionName,
+        filter,
+        limit,
+        output_fields: ['id', 'text', 'category', 'fortification_count', 'last_observed_date', 'example_stocks', 'term', 'outcome'],
+        consistency_level: ConsistencyLevelEnum.Strong,
+      });
+      const rawRows: any[] = Array.isArray(res?.data) ? res.data : (Array.isArray(res) ? res : []);
+      const matches: MarketInsight[] = [];
+      for (const entry of rawRows) {
+        const row = entry?.$meta && typeof entry.$meta === 'object' ? { ...entry, ...entry.$meta } : entry;
+        const stocks = String(row?.example_stocks ?? '')
+          .split(',')
+          .map(s => s.trim().toUpperCase())
+          .filter(Boolean);
+        if (!stocks.includes(safeSymbol)) continue;
+        if (term && row?.term && row.term !== term) continue;
+        matches.push({
+          id: row.id,
+          text: String(row.text ?? ''),
+          category: String(row.category ?? 'General'),
+          term: (row.term as any) || (term ?? 'short_term'),
+          ...(row.outcome ? { outcome: String(row.outcome) } : {}),
+          fortification_count: Number(row.fortification_count ?? 1),
+          last_observed_date: String(row.last_observed_date ?? ''),
+          example_stocks: String(row.example_stocks ?? ''),
+        });
+      }
+      return matches.sort((a, b) => b.last_observed_date.localeCompare(a.last_observed_date));
+    } catch (err) {
+      console.warn(`[Milvus] Query by symbol ${safeSymbol} failed:`, err);
+      return [];
+    }
+  }
+
   async fortifyInsight(
     insight: MarketInsight,
     additionalStock: string,
@@ -141,6 +187,7 @@ export class MilvusService {
     refinedText?: string,
     newVector?: number[],
     term?: 'short_term' | 'monthly',
+    outcome?: 'positive' | 'negative',
   ): Promise<void> {
     try {
       await this.initialize();
@@ -158,6 +205,7 @@ export class MilvusService {
         console.warn(`[Milvus] Cannot fortify insight id=${insight.id} without vector data`);
         return;
       }
+      const resolvedOutcome = outcome || insight.outcome;
 
       await this.client.upsert({
         collection_name: this.collectionName,
@@ -167,6 +215,7 @@ export class MilvusService {
           text: refinedText || insight.text,
           category: insight.category,
           term: term || insight.term || 'short_term',
+          ...(resolvedOutcome ? { outcome: resolvedOutcome } : {}),
           fortification_count: newCount,
           last_observed_date: date,
           example_stocks: updatedStocks,
@@ -188,6 +237,7 @@ export class MilvusService {
     date: string,
     symbol: string,
     term: 'short_term' | 'monthly' = 'short_term',
+    outcome?: 'positive' | 'negative',
   ): Promise<void> {
     try {
       await this.initialize();
@@ -198,6 +248,7 @@ export class MilvusService {
           text,
           category,
           term,
+          ...(outcome ? { outcome } : {}),
           fortification_count: 1,
           last_observed_date: date,
           example_stocks: symbol,

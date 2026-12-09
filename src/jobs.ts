@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { readdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { BhavStore, MissingBhavcopy, UnavailableHistory, screen, shortlist, type Candidate, type Equity } from './bhav.js';
-import { dateValue, todayIST } from './dates.js';
+import { dateValue, todayIST, addDays } from './dates.js';
 import { atomicWrite, cleanupRun, initializeStorage, prune, readOptional } from './storage.js';
 import { selectStocks, refreshClassification, rankStocks, type RankedStock, type Researcher, type ResearchWarning } from './research.js';
 import type { Publisher } from './publish.js';
-import { ACTIVE_GROUPS, loadScreeningConfig, type ScreeningConfig } from './screening.js';
+import { ACTIVE_GROUPS, loadProductionScreeningConfig, loadScreeningConfig, type ScreeningConfig } from './screening.js';
 import { withResearchCache } from './research-cache.js';
 import type { Reporter, ReportReference } from './reports.js';
 import type { ResearchResult } from './research.js';
@@ -55,6 +55,37 @@ export interface JobDependencies {
   resetFrameworkState: () => Promise<void>;
   enrich?: (stocks: RankedStock[], runId: string) => Promise<void>;
   evaluatePredictions?: (job: Job, currentEquities?: Equity[]) => Promise<void>;
+  recentSymbols?: (asOfDate: string) => Promise<Map<string, number>>;
+}
+
+function hasUpcomingCorporateActionRisk(candidate: Candidate, asOfDate: string): boolean {
+  const limitDate = addDays(asOfDate, 7);
+  return (candidate.nse?.corporateActions ?? []).some(action => {
+    if (action.exDate && action.exDate >= asOfDate && action.exDate <= limitDate) return true;
+    return !action.exDate && action.recordDate !== null &&
+      /dividend|split|bonus|right|buyback|demerger/i.test(action.purpose) &&
+      action.recordDate >= asOfDate && action.recordDate <= limitDate;
+  });
+}
+
+function applyPostNseSetupScore(candidate: Candidate): void {
+  if (candidate.setupScore === undefined) return;
+  let delta = 0;
+  const pe = candidate.nse?.pe?.value ?? candidate.nse?.adjustedPe ??
+    candidate.nse?.historical.pe?.value ?? candidate.nse?.historical.adjustedPe?.value ?? null;
+  if (pe !== null) {
+    if (pe >= 45) delta += 10;
+    else if (pe >= 25) delta += 4;
+    else if (pe > 0) delta -= 15;
+  }
+  const mcap = candidate.nse?.marketCapCrore?.value ?? candidate.nse?.historical.marketCapCrore?.value ?? null;
+  if (mcap !== null) {
+    if (mcap >= 5000) delta += 8;
+    else if (mcap >= 1500) delta += 4;
+    else if (mcap > 0) delta -= 10;
+  }
+  if (candidate.recentRepeatCount && candidate.recentRepeatCount > 0) delta -= 25;
+  candidate.setupScore = Math.max(0, Math.min(100, Math.round(candidate.setupScore + delta)));
 }
 
 export class Jobs {
@@ -95,7 +126,7 @@ export class Jobs {
     dateValue(date);
     if (date > todayIST()) throw new Error('Analysis date cannot be in the future');
     if (this.active) throw new BusyError(`Run ${this.active} is already active`);
-    const settings = (this.deps.screeningConfig ?? loadScreeningConfig)();
+    const settings = (this.deps.screeningConfig ?? loadProductionScreeningConfig)();
     const id = randomUUID();
     const createdAt = new Date().toISOString();
     const job: Job = { id, date, createdAt, updatedAt: createdAt, settings, status: 'queued', phase: 'queued' };
@@ -173,17 +204,43 @@ export class Jobs {
       };
       job.phase = 'loading_nse_fundamentals';
       await this.save(job);
-      const selected = shortlist(candidates);
-      const selectedCandidates = [...selected.gainers, ...selected.losers];
-      const contexts = await fundamentals.contexts(history, selectedCandidates);
-      for (const candidate of selectedCandidates) candidate.nse = contexts.get(candidate.isin);
+      const isCleanClose = job.settings.gainers.screenMode === 'clean_close';
+      let pool = candidates;
+      if (this.deps.recentSymbols) {
+        const recentCounts = await this.deps.recentSymbols(job.date);
+        for (const candidate of candidates) {
+          const count = recentCounts.get(candidate.symbol.toUpperCase()) ?? 0;
+          if (count > 0) candidate.recentRepeatCount = count;
+        }
+        if (isCleanClose) {
+          const nonRepeats = candidates.filter(c => (c.recentRepeatCount ?? 0) === 0);
+          if (nonRepeats.length >= Math.min(5, candidates.length)) pool = nonRepeats;
+        }
+      }
+      const candidatesToLoad = isCleanClose
+        ? pool.slice().sort((a, b) => (b.setupScore ?? b.changePercent) - (a.setupScore ?? a.changePercent) ||
+          a.symbol.localeCompare(b.symbol) || a.isin.localeCompare(b.isin)).slice(0, 60)
+        : (() => {
+          const selected = shortlist(pool);
+          return [...selected.gainers, ...selected.losers];
+        })();
+      const contexts = await fundamentals.contexts(history, candidatesToLoad);
+      for (const candidate of candidatesToLoad) {
+        candidate.nse = contexts.get(candidate.isin);
+        applyPostNseSetupScore(candidate);
+      }
+      let activeCandidates = pool;
+      if (isCleanClose) {
+        const withoutExDate = pool.filter(c => !hasUpcomingCorporateActionRisk(c, job.date));
+        if (withoutExDate.length >= Math.min(5, pool.length)) activeCandidates = withoutExDate;
+      }
       job.nseDownloads = fundamentals.downloads;
       job.phase = 'researching';
       await this.save(job);
       const researcher = withResearchCache(
         this.deps.root, job.settings.lookbackDays, job.id, this.deps.researcher(job.id),
       );
-      const results = await selectStocks(candidates, researcher, async (candidate, research, stock) => {
+      const results = await selectStocks(activeCandidates, researcher, async (candidate, research, stock) => {
         console.log(JSON.stringify({
           event: 'stock_assessment', runId: job.id, symbol: candidate.symbol,
           group: candidate.group, profitProbability: research.assessment.profitProbability,
