@@ -76,6 +76,7 @@ function applyPostNseSetupScore(candidate: Candidate): void {
   if (pe !== null) {
     if (pe >= 45) delta += 10;
     else if (pe >= 25) delta += 4;
+    else if (pe > 0 && pe < 15) delta -= 25;
     else if (pe > 0) delta -= 15;
   }
   const mcap = candidate.nse?.marketCapCrore?.value ?? candidate.nse?.historical.marketCapCrore?.value ?? null;

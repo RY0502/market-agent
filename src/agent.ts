@@ -7,7 +7,7 @@ import { resetFrameworkState } from './neon.js';
 import { createReporter, purgeReportStorage, verifyReportHosting } from './report-storage.js';
 import { todayIST, addDays } from './dates.js';
 import { enrichStocks } from './tradingview.js';
-import { evaluatePreviousRun } from './prediction-accuracy.js';
+import { evaluatePreviousRun, extractSymbolFromReportUrl } from './prediction-accuracy.js';
 import { createMilvusService } from './milvus.js';
 import { BhavStore } from './bhav.js';
 
@@ -18,25 +18,29 @@ export async function fetchRecentTopGainers(
   supabaseKey: string,
   asOfDate: string,
   maxTradingRuns = 7,
+  request: typeof fetch = fetch,
 ): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
   if (!supabaseUrl || !supabaseKey) return counts;
   try {
-    const endpoint = `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/top_gainers?select=symbol,updated_at&order=updated_at.desc&limit=350`;
-    const res = await fetch(endpoint, {
+    const endpoint = `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/top_gainers?select=report_url,updated_at&order=updated_at.desc&limit=350`;
+    const res = await request(endpoint, {
       headers: { apikey: supabaseKey, Authorization: `Bearer ${supabaseKey}` },
     });
-    if (!res.ok) return counts;
-    const rows = await res.json() as { symbol?: string; updated_at?: string }[];
+    if (!res.ok) {
+      console.warn(`[Agent] Failed to query recent top_gainers (HTTP ${res.status})`);
+      return counts;
+    }
+    const rows = await res.json() as { report_url?: string | null; updated_at?: string }[];
     const minCalendarDate = addDays(asOfDate, -14);
     const seenDates = new Set<string>();
     for (const row of rows) {
-      if (!row.symbol || !row.updated_at) continue;
+      const sym = extractSymbolFromReportUrl(row.report_url);
+      if (!sym || !row.updated_at) continue;
       const runDate = IST_DATE.format(new Date(row.updated_at));
       if (runDate >= asOfDate || runDate < minCalendarDate) continue;
+      if (!seenDates.has(runDate) && seenDates.size >= maxTradingRuns) break;
       seenDates.add(runDate);
-      if (seenDates.size > maxTradingRuns) continue;
-      const sym = row.symbol.toUpperCase();
       counts.set(sym, (counts.get(sym) ?? 0) + 1);
     }
   } catch (err) {

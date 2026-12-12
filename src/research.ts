@@ -733,8 +733,10 @@ export function createResearcher(root: string, runId: string): Researcher {
           const stMatch = await milvus.searchInsight(stVec, 1, 0.45, 'short_term');
           if (stMatch) {
             const isNeg = stMatch.outcome === 'negative' || /Missed\b|failing the profit threshold/i.test(stMatch.text);
-            if (isNeg) negCount += stMatch.fortification_count || 1;
-            else posCount += stMatch.fortification_count || 1;
+            if ((stMatch.fortification_count ?? 1) >= 2) {
+              if (isNeg) negCount += stMatch.fortification_count;
+              else posCount += stMatch.fortification_count;
+            }
             candidate.shortTermGuidance = stMatch.text;
             console.log(`[Research] Candidate ${candidate.symbol} matched pattern short-term fact (${stMatch.fortification_count}x, ${isNeg ? 'negative' : 'positive'}): "${stMatch.text.slice(0, 70)}..."`);
           }
@@ -755,8 +757,10 @@ export function createResearcher(root: string, runId: string): Researcher {
         if (mtMatch) {
           const isNegMt = mtMatch.outcome === 'negative' ||
             (/reversed|decayed|operator distribution|low liquidity|headwinds/i.test(mtMatch.text) && mtMatch.outcome !== 'positive');
-          if (isNegMt) negCount += mtMatch.fortification_count || 1;
-          else posCount += mtMatch.fortification_count || 1;
+          if ((mtMatch.fortification_count ?? 1) >= 2) {
+            if (isNegMt) negCount += mtMatch.fortification_count;
+            else posCount += mtMatch.fortification_count;
+          }
           candidate.monthlyGuidance = mtMatch.text;
           console.log(`[Research] Candidate ${candidate.symbol} matched monthly fact (${mtMatch.fortification_count}x, ${isNegMt ? 'negative' : 'positive'}): "${mtMatch.text.slice(0, 70)}..."`);
         }

@@ -217,3 +217,15 @@ test('report excludes investor guide, captured sources and boilerplate qualitati
   assert.doesNotMatch(html, /<h2>Captured sources<\/h2>/);
   assert.doesNotMatch(html, /Qualitative research, not a calibrated probability or guarantee of returns/);
 });
+
+test('clean_close reports replace legacy high-to-high labels with close-to-close and setup safety wording', () => {
+  const item = stock();
+  item.candidate.setupScore = 88;
+  item.candidate.negativeInsightFortified = 2;
+  item.candidate.insightFortified = 0;
+  const html = render(item);
+  assert.match(html, /Clean close-to-close gain in the period/);
+  assert.match(html, /Ranked by profit probability, setup safety score/);
+  assert.match(html, /Prior Miss Warning \(2x negative\)/);
+  assert.doesNotMatch(html, /Gain between high to highs in the period/);
+});

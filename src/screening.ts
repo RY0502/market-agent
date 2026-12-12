@@ -96,7 +96,7 @@ export function loadProductionScreeningConfig(env?: Record<string, string | unde
     gainers: {
       ...base.gainers,
       screenMode: resolvedMode,
-      threshold: resolvedMode === 'clean_close' ? Math.min(base.gainers.threshold, 3.5) : base.gainers.threshold,
+      threshold: resolvedMode === 'clean_close' ? Math.min(base.gainers.threshold, 2.8) : base.gainers.threshold,
       maxGainPercent: base.gainers.maxGainPercent ?? 10.5,
       minCloseLocInRange: base.gainers.minCloseLocInRange ?? 0.55,
       minTurnoverCr: Math.max(base.gainers.minTurnoverCr ?? 0, 10),

@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { createPublisher, publicationFile, publicationRow } from '../src/publish.js';
+import { fetchRecentTopGainers } from '../src/agent.js';
 import { initializeStorage } from '../src/storage.js';
 import { candidate, research, reportReference } from './helpers.js';
 
@@ -99,14 +100,46 @@ test('publication payload contains only display columns, never reasons or metada
 
   const medLowPeTrap = {
     ...stock(),
-    research: research('EXAMPLE', { profitProbability: 'medium', pe: { value: 18, source: { url: 'https://example.org', excerpt: 'PE 18' } } }),
+    research: research('EXAMPLE', { profitProbability: 'medium', pe: { value: 21, source: { url: 'https://example.org', excerpt: 'PE 21' } } }),
     riskScore: 30,
-    candidate: { ...stock().candidate, averageTurnover: 120_000_000, closeLocInRange: 0.8 },
+    candidate: { ...stock().candidate, averageTurnover: 250_000_000, closeLocInRange: 0.8 }, // 25 Cr < 50 Cr fails for PE < 25
   };
   assert.equal(publicationRow(medLowPeTrap, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
 
+  const medLowPeLiquidOk = {
+    ...stock(),
+    research: research('EXAMPLE', { profitProbability: 'medium', pe: { value: 21, source: { url: 'https://example.org', excerpt: 'PE 21' } } }),
+    riskScore: 30,
+    candidate: { ...stock().candidate, averageTurnover: 550_000_000, closeLocInRange: 0.8, prior5dReturnPercent: 1, tightRange10dPercent: 10 }, // 55 Cr >= 50 Cr passes
+  };
+  assert.equal(publicationRow(medLowPeLiquidOk, '2026-10-27T12:00:00Z').short_term_gain_potential, true);
+
+  const extremeLowPeHighBlocked = {
+    ...stock(),
+    research: research('EXAMPLE', { profitProbability: 'high', pe: { value: 11.9, source: { url: 'https://example.org', excerpt: 'PE 11.9' } } }),
+    riskScore: 20,
+    candidate: { ...stock().candidate, averageTurnover: 1_000_000_000 }, // 100 Cr still blocked when PE < 15
+  };
+  assert.equal(publicationRow(extremeLowPeHighBlocked, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+
   const loserStock = { ...stock(), candidate: { ...stock().candidate, group: 'losers' as const } };
   assert.equal(publicationRow(loserStock, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+});
+
+test('fetchRecentTopGainers queries report_url and extracts repeat counts over prior 7 runs', async () => {
+  let requestedUrl = '';
+  const mockReq: typeof fetch = async input => {
+    requestedUrl = String(input);
+    return Response.json([
+      { report_url: 'https://reports.example.org/r1/gainers/EMUDHRA.html', updated_at: '2026-12-10T15:35:00Z' },
+      { report_url: 'https://reports.example.org/r2/gainers/EMUDHRA.html', updated_at: '2026-12-09T15:38:00Z' },
+      { report_url: 'https://reports.example.org/r2/gainers/JUBLPHARMA.html', updated_at: '2026-12-09T15:38:00Z' },
+    ]);
+  };
+  const counts = await fetchRecentTopGainers('https://example.supabase.co', 'key', '2026-12-11', 7, mockReq);
+  assert.match(requestedUrl, /select=report_url,updated_at/);
+  assert.equal(counts.get('EMUDHRA'), 2);
+  assert.equal(counts.get('JUBLPHARMA'), 1);
 });
 
 test('publication payload rounds change_percent to 2 decimal places maximum for gainers and losers', () => {

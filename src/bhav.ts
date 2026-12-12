@@ -375,7 +375,7 @@ export function computeInitialSetupScore(metrics: {
   else if (metrics.closeLocInRange < 0.55) score -= 10;
 
   if (metrics.closeChange1dPercent >= 4 && metrics.closeChange1dPercent <= 8.5) score += 12;
-  else if (metrics.closeChange1dPercent >= 3.5 && metrics.closeChange1dPercent <= 10.5) score += 6;
+  else if (metrics.closeChange1dPercent >= 2.8 && metrics.closeChange1dPercent <= 10.5) score += 6;
   else if (metrics.closeChange1dPercent > 11) score -= 15;
 
   if (metrics.prior5dReturnPercent <= 2) score += 15;
@@ -492,6 +492,8 @@ export function screen(
       const changePercent = (change / denom) * 100;
       const magnitudePercent = group === 'gainers' ? changePercent : -changePercent;
       if (magnitudePercent < rule.threshold || averageVolume <= 0) continue;
+      // Quiet 2.8%-3.5% moves require tight pre-breakout consolidation and strong closing control
+      if (isCleanClose && magnitudePercent < 3.5 && (closeLocInRange < 0.70 || tightRange10dPercent > 13)) continue;
       if (rule.maxGainPercent !== undefined && magnitudePercent > rule.maxGainPercent) continue;
       if (rule.minCloseLocInRange !== undefined && closeLocInRange < rule.minCloseLocInRange) continue;
 

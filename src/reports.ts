@@ -327,6 +327,8 @@ export function renderStockReport(
   const gain = fiveDayGain(ordered);
   const rankDisplay = stock.totalPassing ? `${stock.rank} of ${stock.totalPassing}` : `${stock.rank}`;
   const fortified = candidate.insightFortified ?? (assessment as any)?.insightFortified ?? 0;
+  const negativeFortified = candidate.negativeInsightFortified ?? 0;
+  const isCleanClose = candidate.setupScore !== undefined;
   const insightText = candidate.insightText ?? (assessment as any)?.insightText;
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -343,14 +345,14 @@ svg{display:block;width:100%;height:auto;max-width:720px;margin:auto}svg text{fo
 table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #e5eaf0;white-space:nowrap}.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 header,section,footer{overflow-wrap:anywhere}footer{padding:0 8px 20px}
 </style></head><body><main>
-<header><span class="badge">${escape(candidate.group)}</span> <span class="badge">Rank #${escape(rankDisplay)}</span>${fortified > 0 ? ` <span class="badge" style="background:#e6fcf5;color:#0ca678;border:1px solid #20c997;font-weight:600">Insight Backed (Fortified: ${escape(String(fortified))}x)</span>` : ''}<h1>${escape(candidate.symbol)}</h1><p>${escape(candidate.name)}</p>
+<header><span class="badge">${escape(candidate.group)}</span> <span class="badge">Rank #${escape(rankDisplay)}</span>${fortified > 0 ? ` <span class="badge" style="background:#e6fcf5;color:#0ca678;border:1px solid #20c997;font-weight:600">Insight Backed (Fortified: ${escape(String(fortified))}x)</span>` : ''}${negativeFortified > fortified ? ` <span class="badge" style="background:#fff5f5;color:#c92a2a;border:1px solid #ff8787;font-weight:600">Prior Miss Warning (${escape(String(negativeFortified))}x negative)</span>` : ''}<h1>${escape(candidate.symbol)}</h1><p>${escape(candidate.name)}</p>
 <div class="cards"><div class="card">Screen rank<span class="value">#${escape(rankDisplay)}</span><span class="muted">${stock.totalPassing ? `Top ${stock.rank} of ${stock.totalPassing} passing` : 'Rank among screened'}</span></div>
 <div class="card">Bhavcopy close<span class="value">${money(candidate.price)}</span><span class="muted">As of ${escape(candidate.asOfDate)}</span></div>
 <div class="card">Next-week outlook<span class="value">${escape(category)}</span></div>
-<div class="card">Screen-period change<span class="value">${money(candidate.change)}</span>${escape(number(candidate.changePercent))}% (${escape(candidate.baselineDate)} to ${escape(candidate.asOfDate)})<span class="muted" style="display:block;margin-top:2px">${candidate.group === 'gainers' ? 'Gain between high to highs in the period' : 'Movement between low to lows in the period'}</span></div>
+<div class="card">Screen-period change<span class="value">${money(candidate.change)}</span>${escape(number(candidate.changePercent))}% (${escape(candidate.baselineDate)} to ${escape(candidate.asOfDate)})<span class="muted" style="display:block;margin-top:2px">${isCleanClose && candidate.group === 'gainers' ? 'Clean close-to-close gain in the period' : candidate.group === 'gainers' ? 'Gain between high to highs in the period' : 'Movement between low to lows in the period'}</span></div>
 <div class="card">Avg daily turnover<span class="value">${candidate.averageTurnoverCr ? `&#8377;${number(candidate.averageTurnoverCr)} Cr` : money(candidate.averageTurnover)}</span><span class="muted">${candidate.averageTurnoverCr && candidate.averageTurnoverCr >= 10 ? 'High Liquidity (Brand / Institutional)' : candidate.averageTurnoverCr && candidate.averageTurnoverCr >= 5 ? 'Adequate Liquidity' : 'Low / Speculative Float'}</span></div>
 <div class="card">Monthly trend profile<span class="value" style="font-size:18px">${candidate.averageTurnoverCr && candidate.averageTurnoverCr >= 10 ? 'Institutional Trend' : 'Momentum Swing'}</span><span class="muted">30-day positional horizon</span></div></div>
-<p class="muted">Rank by past price movement, not safety, evidence confidence or expected return. An intraday high-to-high comparison is not a realised investment return.</p>
+<p class="muted">${isCleanClose ? 'Ranked by profit probability, setup safety score (close strength, liquidity &amp; tight base), and research risk; past price moves do not guarantee future returns.' : 'Rank by past price movement, not safety, evidence confidence or expected return. An intraday high-to-high comparison is not a realised investment return.'}</p>
 <p class="badge">${escape(cacheText)}</p>${cache?.backgroundResearchedAt ? `<p class="muted">Background researched: ${escape(cache.backgroundResearchedAt)}</p>` : ''}
 <p class="muted">Assessment recorded: ${escape(stock.research.researchedAt)}</p>${stock.research.failure
     ? stock.research.reads.some(read => read.kind === 'scrape' && isTradingViewSource(read.url))
@@ -362,7 +364,7 @@ ${!stock.research.failure ? `<section style="background:#f8fafc;border-left:4px 
 <p style="margin:0;font-size:14px;color:#334155;line-height:1.5">${laymanQuickTake(stock)}</p>
 </section>` : ''}
 ${renderDecisionBrief(stock, Date.parse(createdAt))}
-<section><h2>Recent price performance</h2><p class="muted">Daily NSE bhavcopy closing prices, not intraday/live quotes. Prices are unadjusted for corporate actions. The closing-price graph is separate from the endpoint high-to-high screening calculation.</p>${priceChart(ordered, requestedPoints)}
+<section><h2>Recent price performance</h2><p class="muted">${isCleanClose ? 'Daily NSE bhavcopy closing prices, not intraday/live quotes. Prices are unadjusted for corporate actions.' : 'Daily NSE bhavcopy closing prices, not intraday/live quotes. Prices are unadjusted for corporate actions. The closing-price graph is separate from the endpoint high-to-high screening calculation.'}</p>${priceChart(ordered, requestedPoints)}
 ${priceTable(ordered, gain)}</section>
 ${ordered.some(point => point.high !== undefined) ? `<section><h2>Daily high price performance (up to 5 observations)</h2><p class="muted">Peak intraday high prices from up to five recent NSE bhavcopy observations, not the full screening window.</p>${highPriceChart(ordered.slice(-5))}
 ${highTable(ordered.slice(-5))}</section>` : ''}

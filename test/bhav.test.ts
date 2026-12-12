@@ -499,7 +499,7 @@ test('loadProductionScreeningConfig enforces clean_close, 10 Cr turnover, and bo
     GAINERS_MAX_PRICE: '2000',
   });
   assert.equal(prod.gainers.screenMode, 'clean_close');
-  assert.equal(prod.gainers.threshold, 3.5);
+  assert.equal(prod.gainers.threshold, 2.8);
   assert.equal(prod.gainers.maxGainPercent, 10.5);
   assert.equal(prod.gainers.minCloseLocInRange, 0.55);
   assert.equal(prod.gainers.minTurnoverCr, 10);
@@ -556,4 +556,30 @@ test('clean_close screen uses contextDays for non-zero volatility, filters faded
 
   const ordered = shortlist(candidates);
   assert.equal(ordered.gainers[0]!.symbol, 'CLEAN');
+});
+
+test('clean_close admits quiet 2.8%-3.5% moves only when tightRange <= 13% and closeLoc >= 0.70', () => {
+  const dates = Array.from({ length: 12 }, (_, i) => `2026-11-${String(10 + i).padStart(2, '0')}`);
+  const contextDays = dates.slice(0, 11).map(d => [
+    // TIGHTQ: tight 10-day range ~4% around 500, closes +3.0% with closeLoc = 0.85 -> admitted
+    equity({ symbol: 'TIGHTQ', isin: 'INE001T01001', date: d, close: 500, high: 506, low: 496, volume: 300_000, turnover: 150_000_000 }),
+    // LOOSEQ: wide 20% swing range in prior 10d, closes +3.0% with closeLoc = 0.85 -> rejected (<3.5% requires <=13% base)
+    equity({ symbol: 'LOOSEQ', isin: 'INE002L01001', date: d, close: 500, high: 560, low: 465, volume: 300_000, turnover: 150_000_000 }),
+    // WEAKCQ: tight base, closes +3.0% with closeLoc = 0.60 -> rejected (<3.5% requires >=0.70 closeLoc)
+    equity({ symbol: 'WEAKCQ', isin: 'INE003W01001', date: d, close: 500, high: 506, low: 496, volume: 300_000, turnover: 150_000_000 }),
+  ]);
+  const lastDate = dates[11]!;
+  const current = [
+    equity({ symbol: 'TIGHTQ', isin: 'INE001T01001', date: lastDate, close: 515, high: 518, low: 498, volume: 600_000, turnover: 309_000_000 }),
+    equity({ symbol: 'LOOSEQ', isin: 'INE002L01001', date: lastDate, close: 515, high: 518, low: 498, volume: 600_000, turnover: 309_000_000 }),
+    equity({ symbol: 'WEAKCQ', isin: 'INE003W01001', date: lastDate, close: 515, high: 525, low: 500, volume: 600_000, turnover: 309_000_000 }),
+  ];
+  contextDays.push(current);
+
+  const settings = loadProductionScreeningConfig({
+    LOOKBACK_DAYS: '1', GAINERS_INCREASE_PCT: '5', GAINERS_MIN_TURNOVER_CR: '5',
+    GAINERS_MIN_PRICE: '400', GAINERS_MAX_PRICE: '2000',
+  });
+  const candidates = screen({ current, days: [contextDays[10]!, current], baseline: dates[10]!, contextDays }, settings);
+  assert.deepEqual(candidates.map(c => c.symbol), ['TIGHTQ']);
 });
