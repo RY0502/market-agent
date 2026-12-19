@@ -4,7 +4,7 @@ import { DynamicStructuredTool } from '@langchain/core/tools';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
 import { DatabaseClient, DeepAgentRunner, FilesystemBackend, FreeTierEmbeddings, type AgentMiddleware } from 'freetier-deepagent-framework';
 import { z } from 'zod';
-import { shortlist, type Candidate } from './bhav.js';
+import { shortlist, shouldSuppressRepeat, type Candidate } from './bhav.js';
 import { createMilvusService } from './milvus.js';
 import { ResearchDiagnostics, researchConcurrencySchema, researchLimitsSchema, retryResearchNetwork, type ResearchLimits } from './research-control.js';
 import { runResearchProcess } from './research-process.js';
@@ -715,11 +715,11 @@ export function createResearcher(root: string, runId: string): Researcher {
         let negCount = 0;
         if (stHistory.length > 0) {
           for (const entry of stHistory) {
-            const count = Math.max(1, entry.fortification_count || 1);
             const isNeg = entry.outcome === 'negative' ||
               (/Missed\b|failing the profit threshold/i.test(entry.text) && entry.outcome !== 'positive');
-            if (isNeg) negCount += count;
-            else posCount += count;
+            // Count 1 per distinct evaluation record so multi-stock fortification counts do not inflate a single stock
+            if (isNeg) negCount += 1;
+            else posCount += 1;
           }
           const latest = stHistory[0]!;
           candidate.shortTermGuidance = `Historical short-term record for ${candidate.symbol} (${stHistory.length} evaluations: ${posCount} positive, ${negCount} negative). Latest (${latest.last_observed_date}): ${latest.text}`;
@@ -734,8 +734,9 @@ export function createResearcher(root: string, runId: string): Researcher {
           if (stMatch) {
             const isNeg = stMatch.outcome === 'negative' || /Missed\b|failing the profit threshold/i.test(stMatch.text);
             if ((stMatch.fortification_count ?? 1) >= 2) {
-              if (isNeg) negCount += stMatch.fortification_count;
-              else posCount += stMatch.fortification_count;
+              const capped = Math.min(2, stMatch.fortification_count);
+              if (isNeg) negCount += capped;
+              else posCount += capped;
             }
             candidate.shortTermGuidance = stMatch.text;
             console.log(`[Research] Candidate ${candidate.symbol} matched pattern short-term fact (${stMatch.fortification_count}x, ${isNeg ? 'negative' : 'positive'}): "${stMatch.text.slice(0, 70)}..."`);
@@ -758,8 +759,9 @@ export function createResearcher(root: string, runId: string): Researcher {
           const isNegMt = mtMatch.outcome === 'negative' ||
             (/reversed|decayed|operator distribution|low liquidity|headwinds/i.test(mtMatch.text) && mtMatch.outcome !== 'positive');
           if ((mtMatch.fortification_count ?? 1) >= 2) {
-            if (isNegMt) negCount += mtMatch.fortification_count;
-            else posCount += mtMatch.fortification_count;
+            const capped = Math.min(2, mtMatch.fortification_count);
+            if (isNegMt) negCount += capped;
+            else posCount += capped;
           }
           candidate.monthlyGuidance = mtMatch.text;
           console.log(`[Research] Candidate ${candidate.symbol} matched monthly fact (${mtMatch.fortification_count}x, ${isNegMt ? 'negative' : 'positive'}): "${mtMatch.text.slice(0, 70)}..."`);
@@ -1076,8 +1078,10 @@ export function computeSafetyRankScore(stock: RankedStock): number {
   if ((candidate.volumeRatio20d ?? candidate.volumeRatio ?? 0) > 10) {
     trapPenalty += 30;
   }
-  if ((candidate.recentRepeatCount ?? 0) > 0) {
+  if (shouldSuppressRepeat(candidate, peValue)) {
     trapPenalty += 40;
+  } else if ((candidate.recentRepeatCount ?? 0) > 0) {
+    trapPenalty += 10;
   }
 
   return probabilityScore + setupBonus + insightScore + safetyScore + turnoverBonus - trapPenalty;

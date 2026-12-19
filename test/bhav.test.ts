@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { BhavStore, MissingBhavcopy, UnavailableHistory, archiveUrl, fallbackArchiveUrl, parseBhav, parseBhavDate, screen, shortlist } from '../src/bhav.js';
+import { BhavStore, MissingBhavcopy, UnavailableHistory, archiveUrl, fallbackArchiveUrl, parseBhav, parseBhavDate, screen, shortlist, shouldSuppressRepeat } from '../src/bhav.js';
 import { loadProductionScreeningConfig, loadScreeningConfig } from '../src/screening.js';
 import { addDays, dateValue, monthsBefore, todayIST } from '../src/dates.js';
 import { initializeStorage, prune } from '../src/storage.js';
@@ -582,4 +582,13 @@ test('clean_close admits quiet 2.8%-3.5% moves only when tightRange <= 13% and c
   });
   const candidates = screen({ current, days: [contextDays[10]!, current], baseline: dates[10]!, contextDays }, settings);
   assert.deepEqual(candidates.map(c => c.symbol), ['TIGHTQ']);
+});
+
+test('shouldSuppressRepeat keeps fresh 1st-repeat leaders and blocks exhausted, low-PE, or multi-repeat chases', () => {
+  assert.equal(shouldSuppressRepeat({ recentRepeatCount: 0, prior5dReturnPercent: 20 }, 10), false);
+  assert.equal(shouldSuppressRepeat({ recentRepeatCount: 1, prior5dReturnPercent: 3.7 }, 40.24), false, 'Fresh strong leader repeat kept');
+  assert.equal(shouldSuppressRepeat({ recentRepeatCount: 1, prior5dReturnPercent: 0 }, null), false, 'Fresh unknown-PE repeat kept');
+  assert.equal(shouldSuppressRepeat({ recentRepeatCount: 1, prior5dReturnPercent: 12.5 }, 45), true, 'Extended repeat blocked');
+  assert.equal(shouldSuppressRepeat({ recentRepeatCount: 1, prior5dReturnPercent: 1.0 }, 4.93), true, 'Low-PE cyclical repeat blocked');
+  assert.equal(shouldSuppressRepeat({ recentRepeatCount: 2, prior5dReturnPercent: 1.0 }, 60), true, 'Multi-repeat blocked');
 });

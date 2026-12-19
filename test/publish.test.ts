@@ -98,6 +98,20 @@ test('publication payload contains only display columns, never reasons or metada
   };
   assert.equal(publicationRow(repeatAlert, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
 
+  const freshLeaderRepeat = {
+    ...stock(),
+    research: research('EXAMPLE', { profitProbability: 'high', pe: { value: 40.2, source: { url: 'https://example.org', excerpt: 'PE 40.2' } } }),
+    candidate: { ...stock().candidate, recentRepeatCount: 1, prior5dReturnPercent: 3.7 },
+  };
+  assert.equal(publicationRow(freshLeaderRepeat, '2026-10-27T12:00:00Z').short_term_gain_potential, true);
+
+  const multiRepeatBlocked = {
+    ...stock(),
+    research: research('EXAMPLE', { profitProbability: 'high', pe: { value: 40.2, source: { url: 'https://example.org', excerpt: 'PE 40.2' } } }),
+    candidate: { ...stock().candidate, recentRepeatCount: 2, prior5dReturnPercent: 1.0 },
+  };
+  assert.equal(publicationRow(multiRepeatBlocked, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+
   const medLowPeTrap = {
     ...stock(),
     research: research('EXAMPLE', { profitProbability: 'medium', pe: { value: 21, source: { url: 'https://example.org', excerpt: 'PE 21' } } }),

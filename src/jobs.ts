@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { BhavStore, MissingBhavcopy, UnavailableHistory, screen, shortlist, type Candidate, type Equity } from './bhav.js';
+import { BhavStore, MissingBhavcopy, UnavailableHistory, screen, shortlist, shouldSuppressRepeat, type Candidate, type Equity } from './bhav.js';
 import { dateValue, todayIST, addDays } from './dates.js';
 import { atomicWrite, cleanupRun, initializeStorage, prune, readOptional } from './storage.js';
 import { selectStocks, refreshClassification, rankStocks, type RankedStock, type Researcher, type ResearchWarning } from './research.js';
@@ -41,6 +41,8 @@ export interface Job {
   }[];
   results?: { gainers: RankedStock[]; losers: RankedStock[] };
   inserted?: { gainers: number; losers: number };
+  allNullAlert?: boolean;
+  retriedSymbols?: string[];
 }
 export class BusyError extends Error {}
 
@@ -56,6 +58,7 @@ export interface JobDependencies {
   enrich?: (stocks: RankedStock[], runId: string) => Promise<void>;
   evaluatePredictions?: (job: Job, currentEquities?: Equity[]) => Promise<void>;
   recentSymbols?: (asOfDate: string) => Promise<Map<string, number>>;
+  researchRetryDelayMs?: number;
 }
 
 function hasUpcomingCorporateActionRisk(candidate: Candidate, asOfDate: string): boolean {
@@ -85,7 +88,8 @@ function applyPostNseSetupScore(candidate: Candidate): void {
     else if (mcap >= 1500) delta += 4;
     else if (mcap > 0) delta -= 10;
   }
-  if (candidate.recentRepeatCount && candidate.recentRepeatCount > 0) delta -= 25;
+  if (shouldSuppressRepeat(candidate, pe)) delta -= 25;
+  else if ((candidate.recentRepeatCount ?? 0) > 0) delta -= 5;
   candidate.setupScore = Math.max(0, Math.min(100, Math.round(candidate.setupScore + delta)));
 }
 
@@ -213,10 +217,6 @@ export class Jobs {
           const count = recentCounts.get(candidate.symbol.toUpperCase()) ?? 0;
           if (count > 0) candidate.recentRepeatCount = count;
         }
-        if (isCleanClose) {
-          const nonRepeats = candidates.filter(c => (c.recentRepeatCount ?? 0) === 0);
-          if (nonRepeats.length >= Math.min(5, candidates.length)) pool = nonRepeats;
-        }
       }
       const candidatesToLoad = isCleanClose
         ? pool.slice().sort((a, b) => (b.setupScore ?? b.changePercent) - (a.setupScore ?? a.changePercent) ||
@@ -232,8 +232,13 @@ export class Jobs {
       }
       let activeCandidates = pool;
       if (isCleanClose) {
-        const withoutExDate = pool.filter(c => !hasUpcomingCorporateActionRisk(c, job.date));
-        if (withoutExDate.length >= Math.min(5, pool.length)) activeCandidates = withoutExDate;
+        const eligible = pool.filter(c => !shouldSuppressRepeat(c) && !hasUpcomingCorporateActionRisk(c, job.date));
+        if (eligible.length >= Math.min(5, pool.length)) {
+          activeCandidates = eligible;
+        } else {
+          const withoutExDate = pool.filter(c => !hasUpcomingCorporateActionRisk(c, job.date));
+          if (withoutExDate.length >= Math.min(5, pool.length)) activeCandidates = withoutExDate;
+        }
       }
       job.nseDownloads = fundamentals.downloads;
       job.phase = 'researching';
@@ -260,6 +265,50 @@ export class Jobs {
         });
         await this.save(job);
       }, job.id);
+
+      // Outage recovery: if >= 50% of gainers failed with runtime errors, retry those sequentially once
+      const failedGainers = results.gainers.filter(s => Boolean(s.research.failure));
+      if (results.gainers.length >= 2 && failedGainers.length >= Math.ceil(results.gainers.length * 0.5)) {
+        const delayMs = this.deps.researchRetryDelayMs ?? 15_000;
+        console.warn(JSON.stringify({
+          event: 'research_outage_retry_started', runId: job.id, date: job.date,
+          failedCount: failedGainers.length, total: results.gainers.length, delayMs,
+        }));
+        if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+        job.retriedSymbols = failedGainers.map(s => s.candidate.symbol);
+        const retryResults = await selectStocks(
+          failedGainers.map(s => s.candidate),
+          researcher,
+          async () => {},
+          job.id,
+          1,
+        );
+        const retryMap = new Map(retryResults.gainers.map(s => [s.candidate.isin, s]));
+        let recovered = 0;
+        for (let i = 0; i < results.gainers.length; i++) {
+          const orig = results.gainers[i]!;
+          const retried = retryMap.get(orig.candidate.isin);
+          if (retried && (!retried.research.failure || retried.research.assessment.profitProbability !== null)) {
+            results.gainers[i] = { ...retried, rank: orig.rank, totalPassing: orig.totalPassing };
+            recovered++;
+          }
+        }
+        console.info(JSON.stringify({
+          event: 'research_outage_retry_finished', runId: job.id, date: job.date,
+          attempted: failedGainers.length, recovered,
+        }));
+      }
+
+      if (results.gainers.length >= 2 && results.gainers.every(s => s.research.assessment.profitProbability === null)) {
+        job.allNullAlert = true;
+        const failureCount = results.gainers.filter(s => Boolean(s.research.failure)).length;
+        console.error(JSON.stringify({
+          event: 'research_all_null_alert', runId: job.id, date: job.date,
+          count: results.gainers.length, failureCount,
+          failureSample: results.gainers.find(s => s.research.failure)?.research.failure ?? null,
+        }));
+      }
+
       job.phase = 'enriching';
       await this.save(job);
       if (this.deps.enrich) await this.deps.enrich([...results.gainers, ...results.losers], job.id);

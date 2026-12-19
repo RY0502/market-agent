@@ -2,6 +2,7 @@ import { createClient } from '@supabase/supabase-js';
 import path from 'node:path';
 import { z } from 'zod';
 import type { RankedStock } from './research.js';
+import { shouldSuppressRepeat } from './bhav.js';
 import { atomicWrite, readOptional } from './storage.js';
 import { ACTIVE_GROUPS } from './screening.js';
 
@@ -22,7 +23,7 @@ export function hasShortTermGainPotential(stock: RankedStock): boolean {
   // Hard anti-trap guards: block exhausted runners, climax volume spikes, repeat chases, faded closes, extreme low-P/E cyclicals, and negative Milvus track records
   if ((candidate.prior5dReturnPercent ?? 0) >= 6) return false;
   if ((candidate.volumeRatio20d ?? candidate.volumeRatio ?? 0) > 10) return false;
-  if ((candidate.recentRepeatCount ?? 0) > 0) return false;
+  if (shouldSuppressRepeat(candidate, peValue)) return false;
   if (candidate.closeLocInRange !== undefined && candidate.closeLocInRange < 0.55) return false;
   if (peValue !== null && peValue > 0 && peValue < 15) return false;
   if ((candidate.negativeInsightFortified ?? 0) > (candidate.insightFortified ?? 0) && prob !== 'high') return false;

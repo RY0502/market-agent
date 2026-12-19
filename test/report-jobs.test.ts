@@ -87,3 +87,69 @@ for (const lookback of [2, 3, 30]) {
     } finally { await jobs.wait(); await rm(root, { recursive: true }); }
   });
 }
+
+test('jobs retry failed research once during widespread outage and flag persistent all-null runs', async () => {
+  const date = todayIST();
+  const seedPair = async (root: string) => {
+    for (let day = addDays(date, -30); day <= date; day = addDays(day, 1)) {
+      await seedNse(root, day);
+      await writeFile(path.join(root, 'bhav', `${day}.csv`), csv(day, [
+        equity({ symbol: 'ALPHA', isin: 'INE001A01001', date: day, close: day === date ? 500 : 400, high: day === date ? 520 : 410, low: 390 }),
+        equity({ symbol: 'BETA', isin: 'INE002B01001', date: day, close: day === date ? 600 : 450, high: day === date ? 620 : 460, low: 440 }),
+      ]));
+    }
+  };
+
+  // Case 1: Transient outage recovers on sequential retry pass
+  const root1 = await mkdtemp(path.join(os.tmpdir(), 'outage-recover-'));
+  const attempts = new Map<string, number>();
+  const jobs1 = new Jobs({
+    root: root1,
+    screeningConfig: () => loadScreeningConfig({ LOOKBACK_DAYS: '3' }),
+    researchRetryDelayMs: 0,
+    resetFrameworkState: async () => {},
+    request: async () => { throw new Error('All bhavcopies cached'); },
+    researcher: () => async c => {
+      const n = (attempts.get(c.symbol) ?? 0) + 1;
+      attempts.set(c.symbol, n);
+      if (n === 1) throw new Error('Provider 429 outage');
+      return research(c.symbol);
+    },
+    report: async (stock, runId) => reportReference(stock.candidate.symbol, runId),
+    publish: async () => {},
+  });
+  try {
+    await jobs1.initialize();
+    await seedPair(root1);
+    const job = await jobs1.start(date);
+    await jobs1.wait();
+    const saved = (await jobs1.get(job.id))!;
+    assert.equal(saved.status, 'completed', saved.error);
+    assert.equal(saved.retriedSymbols?.length, 2);
+    assert.equal(saved.allNullAlert, undefined);
+    assert.ok(saved.stockOutcomes!.every(s => s.profitProbability === 'high'));
+  } finally { await jobs1.wait(); await rm(root1, { recursive: true }); }
+
+  // Case 2: Persistent outage sets allNullAlert = true after retry
+  const root2 = await mkdtemp(path.join(os.tmpdir(), 'outage-persist-'));
+  const jobs2 = new Jobs({
+    root: root2,
+    screeningConfig: () => loadScreeningConfig({ LOOKBACK_DAYS: '3' }),
+    researchRetryDelayMs: 0,
+    resetFrameworkState: async () => {},
+    request: async () => { throw new Error('All bhavcopies cached'); },
+    researcher: () => async () => { throw new Error('Permanent provider outage'); },
+    report: async (stock, runId) => reportReference(stock.candidate.symbol, runId),
+    publish: async () => {},
+  });
+  try {
+    await jobs2.initialize();
+    await seedPair(root2);
+    const job = await jobs2.start(date);
+    await jobs2.wait();
+    const saved = (await jobs2.get(job.id))!;
+    assert.equal(saved.status, 'completed', saved.error);
+    assert.equal(saved.retriedSymbols?.length, 2);
+    assert.equal(saved.allNullAlert, true);
+  } finally { await jobs2.wait(); await rm(root2, { recursive: true }); }
+});

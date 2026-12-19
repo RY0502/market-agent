@@ -549,3 +549,22 @@ export function shortlist(candidates: Candidate[]): { gainers: Candidate[]; lose
     .slice(0, SHORTLIST_SIZE);
   return { gainers: order('gainers'), losers: order('losers') };
 }
+
+/**
+ * Conditional repeat suppression: blocks exhausted (>=12% prior 5d), low-P/E (<25),
+ * or multi-repeat (>=2x in prior 7 runs) stocks while keeping fresh strong-leader continuations.
+ */
+export function shouldSuppressRepeat(
+  candidate: Pick<Candidate, 'recentRepeatCount' | 'prior5dReturnPercent' | 'nse'>,
+  peOverride?: number | null,
+): boolean {
+  const repeats = candidate.recentRepeatCount ?? 0;
+  if (repeats <= 0) return false;
+  if (repeats >= 2) return true;
+  const pe = peOverride !== undefined
+    ? peOverride
+    : (candidate.nse?.pe?.value ?? candidate.nse?.adjustedPe ??
+      candidate.nse?.historical.pe?.value ?? candidate.nse?.historical.adjustedPe?.value ?? null);
+  if (pe !== null && pe > 0 && pe < 25) return true;
+  return (candidate.prior5dReturnPercent ?? 0) >= 12;
+}
