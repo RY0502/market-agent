@@ -2,9 +2,17 @@ import { fork } from 'node:child_process';
 import { ResearchLimitError } from './research-control.js';
 
 // Terminating the isolated process also stops requests in tools that ignore AbortSignal.
-export function runResearchProcess<T>(entry: URL, input: object, timeoutMs: number): Promise<T> {
+export function runResearchProcess<T>(
+  entry: URL,
+  input: object,
+  timeoutMs: number,
+  envOverride?: Record<string, string>,
+): Promise<T> {
   return new Promise((resolve, reject) => {
-    const child = fork(entry, [], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    const child = fork(entry, [], {
+      stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+      ...(envOverride ? { env: { ...process.env, ...envOverride } } : {}),
+    });
     let result: T;
     let received = false;
     let failure: Error | undefined;

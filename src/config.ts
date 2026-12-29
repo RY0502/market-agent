@@ -29,9 +29,11 @@ export function loadConfig() {
     MILVUS_URI: z.string().optional(),
     MILVUS_ADDRESS: z.string().optional(),
     MILVUS_TOKEN: z.string().optional(),
-    MILVUS_COLLECTION_NAME: z.string().default('market_insights'),
+    MILVUS_COLLECTION_NAME: z.string().default('market_insights_cf'),
+    MILVUS_DIMENSION: z.coerce.number().int().positive().default(768),
+    CLOUDFLARE_EMBEDDING_MODEL: z.string().default('@cf/baai/bge-base-en-v1.5'),
     PROFIT_ACCURACY_THRESHOLD_PCT: z.coerce.number().default(5.0),
-    MILVUS_SIMILARITY_THRESHOLD: z.coerce.number().default(0.50),
+    MILVUS_SIMILARITY_THRESHOLD: z.coerce.number().default(0.68),
   }).parse(process.env);
   return { ...env, ...loadReportConfig(), DATA_DIR: path.resolve(env.DATA_DIR) };
 }

@@ -2,7 +2,8 @@ import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import type { Serialized } from '@langchain/core/load/serializable';
 import { DynamicStructuredTool } from '@langchain/core/tools';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
-import { DatabaseClient, DeepAgentRunner, FilesystemBackend, FreeTierEmbeddings, type AgentMiddleware } from 'freetier-deepagent-framework';
+import { DatabaseClient, DeepAgentRunner, FilesystemBackend, type AgentMiddleware } from 'freetier-deepagent-framework';
+import { CloudflareEmbeddings } from './embeddings.js';
 import { z } from 'zod';
 import { shortlist, shouldSuppressRepeat, type Candidate } from './bhav.js';
 import { createMilvusService } from './milvus.js';
@@ -700,6 +701,50 @@ export function validateAssessment(
 
 export type Researcher = (candidate: Candidate, cached?: CachedResearchContext) => Promise<ResearchResult>;
 
+export const DEFAULT_NVIDIA_DEEP_AGENT_MODEL = 'nvidia/nemotron-3.5-bolt-e4b';
+export const DEFAULT_NVIDIA_DEEP_AGENT_FALLBACK_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
+
+export function shouldFallbackNvidiaModel(error: unknown): boolean {
+  const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return /ResearchLimitError|deadline exceeded|timeout|timed out|aborted|DEGRADED function|\b(?:410|404|500|502|503|504)\b/i.test(msg);
+}
+
+export async function runWithNvidiaModelFallback<T>(
+  symbol: string,
+  runId: string,
+  totalTimeoutMs: number,
+  execute: (timeoutMs: number, envOverride?: Record<string, string>) => Promise<T>,
+  env: Record<string, string | undefined> = process.env,
+): Promise<T> {
+  const primaryModel = env.NVIDIA_DEEP_AGENT_MODEL?.trim() || DEFAULT_NVIDIA_DEEP_AGENT_MODEL;
+  const fallbackModel = env.NVIDIA_DEEP_AGENT_FALLBACK_MODEL?.trim() || DEFAULT_NVIDIA_DEEP_AGENT_FALLBACK_MODEL;
+  const hasDistinctFallback = Boolean(fallbackModel && fallbackModel !== primaryModel);
+  const firstTimeoutMs = hasDistinctFallback
+    ? Math.min(totalTimeoutMs, Math.max(90_000, Math.floor(totalTimeoutMs / 2)))
+    : totalTimeoutMs;
+
+  try {
+    return await execute(firstTimeoutMs, { NVIDIA_DEEP_AGENT_MODEL: primaryModel });
+  } catch (primaryError) {
+    if (!hasDistinctFallback || !shouldFallbackNvidiaModel(primaryError)) {
+      throw primaryError;
+    }
+    const secondTimeoutMs = hasDistinctFallback
+      ? Math.min(totalTimeoutMs, Math.max(90_000, totalTimeoutMs - firstTimeoutMs))
+      : totalTimeoutMs;
+    console.warn(JSON.stringify({
+      event: 'research_model_fallback',
+      runId,
+      symbol,
+      fromModel: primaryModel,
+      toModel: fallbackModel,
+      reason: primaryError instanceof Error ? primaryError.message.slice(0, 200) : String(primaryError).slice(0, 200),
+      timeoutMs: secondTimeoutMs,
+    }));
+    return await execute(secondTimeoutMs, { NVIDIA_DEEP_AGENT_MODEL: fallbackModel });
+  }
+}
+
 export function createResearcher(root: string, runId: string): Researcher {
   const limits = researchLimitsSchema.parse(process.env);
   const extension = import.meta.url.endsWith('.ts') ? 'ts' : 'js';
@@ -707,7 +752,7 @@ export function createResearcher(root: string, runId: string): Researcher {
   return async (candidate, cached) => {
     if (milvus && !candidate.shortTermGuidance && !candidate.monthlyGuidance) {
       try {
-        const emb = new FreeTierEmbeddings();
+        const emb = new CloudflareEmbeddings();
 
         // 1. Query Milvus directly by exact symbol first for short-term empirical track record
         const stHistory = await milvus.searchBySymbol(candidate.symbol, 'short_term', 15);
@@ -730,7 +775,7 @@ export function createResearcher(root: string, runId: string): Researcher {
           const peVal = candidate.nse?.pe?.value ?? candidate.nse?.adjustedPe;
           const stQuery = `NSE short-term price movement breakout close location turnover ${turnoverCr} Cr PE ${peVal ?? 'unknown'} profit accuracy`;
           const stVec = await emb.embedQuery(stQuery);
-          const stMatch = await milvus.searchInsight(stVec, 1, 0.45, 'short_term');
+          const stMatch = await milvus.searchInsight(stVec, 1, 0.66, 'short_term');
           if (stMatch) {
             const isNeg = stMatch.outcome === 'negative' || /Missed\b|failing the profit threshold/i.test(stMatch.text);
             if ((stMatch.fortification_count ?? 1) >= 2) {
@@ -753,7 +798,7 @@ export function createResearcher(root: string, runId: string): Researcher {
           : 'moderate liquidity';
         const mtQuery = `${mcapTier} ${turnoverTier} brand moat secular tailwind 30-day positional compounder vs operator distribution reversal`;
         const mtVec = await emb.embedQuery(mtQuery);
-        const mtMatch = await milvus.searchInsight(mtVec, 1, 0.40, 'monthly');
+        const mtMatch = await milvus.searchInsight(mtVec, 1, 0.65, 'monthly');
 
         if (mtMatch) {
           const isNegMt = mtMatch.outcome === 'negative' ||
@@ -784,9 +829,16 @@ export function createResearcher(root: string, runId: string): Researcher {
       mode: cached ? 'cached_refresh' : 'full_research', limits,
     }));
     try {
-      return await runResearchProcess<ResearchResult>(
-        new URL(`./research-worker.${extension}`, import.meta.url), { root, runId, candidate, limits, cached },
+      return await runWithNvidiaModelFallback(
+        candidate.symbol,
+        runId,
         limits.RESEARCH_TIMEOUT_MS,
+        (timeoutMs, envOverride) => runResearchProcess<ResearchResult>(
+          new URL(`./research-worker.${extension}`, import.meta.url),
+          { root, runId, candidate, limits: { ...limits, RESEARCH_TIMEOUT_MS: timeoutMs }, cached },
+          timeoutMs,
+          envOverride,
+        ),
       );
     } catch (error) {
       console.error(JSON.stringify({
@@ -954,6 +1006,8 @@ Never remove or rerank shortlisted stocks. Only the application may publish to S
       candidate.tightRange10dPercent !== undefined ? `Prior 10d Base Range: ${candidate.tightRange10dPercent.toFixed(1)}%` : '',
       candidate.prior5dReturnPercent !== undefined ? `Prior 5d Run Before Today: ${candidate.prior5dReturnPercent >= 0 ? '+' : ''}${candidate.prior5dReturnPercent.toFixed(1)}%` : '',
       candidate.volumeRatio20d !== undefined ? `Vol Ratio vs 20d Avg: ${candidate.volumeRatio20d.toFixed(2)}x` : `Vol Ratio: ${candidate.volumeRatio.toFixed(2)}x`,
+      candidate.gapTodayPercent !== undefined ? `Signal-Day Open Gap: ${candidate.gapTodayPercent >= 0 ? '+' : ''}${candidate.gapTodayPercent.toFixed(2)}%` : '',
+      candidate.upperWickPercent !== undefined ? `Upper Wick from High: ${candidate.upperWickPercent.toFixed(2)}%` : '',
       candidate.marketBreadthPercent !== undefined ? `Market Breadth (10d +ve): ${candidate.marketBreadthPercent.toFixed(1)}%` : '',
       candidate.setupScore !== undefined ? `Setup Score: ${candidate.setupScore}/100` : '',
       candidate.recentRepeatCount ? `Recent 7-Run Repeat Appearances: ${candidate.recentRepeatCount}` : '',

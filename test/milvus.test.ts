@@ -225,3 +225,36 @@ test('MilvusService searchBySymbol unwraps $meta, enforces exact CSV token match
   assert.equal(capturedInsert.data[0].outcome, 'negative');
   assert.equal(capturedInsert.data[0].term, 'short_term');
 });
+
+test('createMilvusService defaults to 768-dim market_insights_cf and CloudflareEmbeddings rotates accounts', async () => {
+  const { CloudflareEmbeddings } = await import('../src/embeddings.js');
+  const svc = createMilvusService({ MILVUS_URI: 'https://example.zilliz.com', MILVUS_TOKEN: 'tok' })!;
+  try {
+    assert.equal(svc.collectionName, 'market_insights_cf');
+    assert.equal(svc.dimension, 768);
+    assert.equal(svc.similarityThreshold, 0.68);
+  } finally {
+    const client = (svc as any).client;
+    if (typeof client?.connectPromise?.catch === 'function') client.connectPromise.catch(() => {});
+    if (typeof client?.closeConnection === 'function') await client.closeConnection();
+  }
+
+  const calledAccounts: string[] = [];
+  const emb = new CloudflareEmbeddings({
+    credentials: [
+      { accountId: 'acc-1', apiToken: 'tok-1' },
+      { accountId: 'acc-2', apiToken: 'tok-2' },
+    ],
+    request: async input => {
+      const url = String(input);
+      calledAccounts.push(url);
+      if (url.includes('acc-1')) return new Response('rate limit', { status: 429 });
+      return Response.json({ success: true, result: { data: [Array(768).fill(0.25)] } });
+    },
+  });
+  const vec = await emb.embedQuery('hello market');
+  assert.equal(vec.length, 768);
+  assert.equal(calledAccounts.length, 2);
+  assert.ok(calledAccounts[0]!.includes('acc-1'));
+  assert.ok(calledAccounts[1]!.includes('acc-2'));
+});

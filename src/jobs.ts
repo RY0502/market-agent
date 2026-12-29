@@ -266,37 +266,60 @@ export class Jobs {
         await this.save(job);
       }, job.id);
 
-      // Outage recovery: if >= 50% of gainers failed with runtime errors, retry those sequentially once
+      const isTimeoutFailure = (s: RankedStock) =>
+        s.research.failure?.name === 'ResearchLimitError' ||
+        /deadline exceeded|timeout|timed out/i.test(s.research.failure?.message ?? '');
+
+      // Outage recovery: only retry fast transient failures (never 360s timeouts),
+      // and probe 1 stock first so a persistent outage aborts immediately instead of stalling for hours.
       const failedGainers = results.gainers.filter(s => Boolean(s.research.failure));
-      if (results.gainers.length >= 2 && failedGainers.length >= Math.ceil(results.gainers.length * 0.5)) {
+      const retryableFailures = failedGainers.filter(s => !isTimeoutFailure(s));
+      const timeoutCount = failedGainers.length - retryableFailures.length;
+      if (results.gainers.length >= 2 && timeoutCount > 0 && retryableFailures.length === 0) {
+        console.warn(JSON.stringify({
+          event: 'research_outage_retry_skipped_timeout', runId: job.id, date: job.date,
+          timeoutCount, total: results.gainers.length,
+        }));
+      } else if (results.gainers.length >= 2 && retryableFailures.length >= Math.ceil(results.gainers.length * 0.5)) {
         const delayMs = this.deps.researchRetryDelayMs ?? 15_000;
         console.warn(JSON.stringify({
           event: 'research_outage_retry_started', runId: job.id, date: job.date,
-          failedCount: failedGainers.length, total: results.gainers.length, delayMs,
+          failedCount: retryableFailures.length, skippedTimeouts: timeoutCount, total: results.gainers.length, delayMs,
         }));
         if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
-        job.retriedSymbols = failedGainers.map(s => s.candidate.symbol);
-        const retryResults = await selectStocks(
-          failedGainers.map(s => s.candidate),
-          researcher,
-          async () => {},
-          job.id,
-          1,
-        );
-        const retryMap = new Map(retryResults.gainers.map(s => [s.candidate.isin, s]));
-        let recovered = 0;
-        for (let i = 0; i < results.gainers.length; i++) {
-          const orig = results.gainers[i]!;
-          const retried = retryMap.get(orig.candidate.isin);
-          if (retried && (!retried.research.failure || retried.research.assessment.profitProbability !== null)) {
-            results.gainers[i] = { ...retried, rank: orig.rank, totalPassing: orig.totalPassing };
-            recovered++;
+        const probeCandidate = retryableFailures[0]!.candidate;
+        const probeResults = await selectStocks([probeCandidate], researcher, async () => {}, job.id, 1);
+        const probeStock = probeResults.gainers[0];
+        const probeRecovered = Boolean(probeStock && (!probeStock.research.failure || probeStock.research.assessment.profitProbability !== null));
+        if (!probeRecovered) {
+          job.retriedSymbols = [probeCandidate.symbol];
+          console.warn(JSON.stringify({
+            event: 'research_outage_retry_aborted', runId: job.id, date: job.date,
+            probeSymbol: probeCandidate.symbol,
+            probeFailure: probeStock?.research.failure ?? null,
+          }));
+        } else {
+          const restCandidates = retryableFailures.slice(1).map(s => s.candidate);
+          const restResults = restCandidates.length
+            ? await selectStocks(restCandidates, researcher, async () => {}, job.id, 1)
+            : { gainers: [], losers: [] };
+          const allRetried = [probeStock!, ...restResults.gainers];
+          job.retriedSymbols = allRetried.map(s => s.candidate.symbol);
+          const retryMap = new Map(allRetried.map(s => [s.candidate.isin, s]));
+          let recovered = 0;
+          for (let i = 0; i < results.gainers.length; i++) {
+            const orig = results.gainers[i]!;
+            const retried = retryMap.get(orig.candidate.isin);
+            if (retried && (!retried.research.failure || retried.research.assessment.profitProbability !== null)) {
+              results.gainers[i] = { ...retried, rank: orig.rank, totalPassing: orig.totalPassing };
+              recovered++;
+            }
           }
+          console.info(JSON.stringify({
+            event: 'research_outage_retry_finished', runId: job.id, date: job.date,
+            attempted: allRetried.length, recovered,
+          }));
         }
-        console.info(JSON.stringify({
-          event: 'research_outage_retry_finished', runId: job.id, date: job.date,
-          attempted: failedGainers.length, recovered,
-        }));
       }
 
       if (results.gainers.length >= 2 && results.gainers.every(s => s.research.assessment.profitProbability === null)) {
@@ -344,7 +367,7 @@ export class Jobs {
         }
       }
       const stocks = [...results.gainers, ...results.losers];
-      const requestedPoints = 10;
+      const requestedPoints = 22;
       const prices = await store.chartPrices(history, stocks.map(stock => stock.candidate), requestedPoints);
       job.downloads = store.downloads;
       job.missingDates = store.missingDates;

@@ -13,6 +13,7 @@ export interface Equity {
   isin: string;
   name: string;
   date: string;
+  open?: number;
   close: number;
   high: number;
   low: number;
@@ -48,6 +49,8 @@ export interface Candidate {
   prior20dReturnPercent?: number;
   volumeRatio20d?: number;
   turnover20dCr?: number;
+  gapTodayPercent?: number;
+  upperWickPercent?: number;
   marketBreadthPercent?: number;
   setupScore?: number;
   recentRepeatCount?: number;
@@ -60,6 +63,7 @@ export interface Candidate {
 
 export interface PricePoint {
   date: string;
+  open?: number;
   close: number;
   high?: number;
 }
@@ -166,8 +170,12 @@ export function parseBhav(csv: string, date: string, isinMap?: Map<string, strin
       throw new Error(`Invalid or duplicate equity identity: ${symbol}/${isin}`);
     }
     seen.add(isin);
+    const openKey = modern ? 'OpnPric' : secFull ? 'OPEN_PRICE' : 'OPEN';
+    const rawOpen = row[openKey]?.trim();
+    const parsedOpen = rawOpen ? Number(rawOpen) : NaN;
     const equity: Equity = {
       symbol, isin, name: row.FinInstrmNm || symbol, date,
+      ...(Number.isFinite(parsedOpen) && parsedOpen > 0 ? { open: parsedOpen } : {}),
       close: number(row, modern ? 'ClsPric' : secFull ? 'CLOSE_PRICE' : 'CLOSE'),
       high: number(row, modern ? 'HghPric' : secFull ? 'HIGH_PRICE' : 'HIGH'),
       low: number(row, modern ? 'LwPric' : secFull ? 'LOW_PRICE' : 'LOW'),
@@ -329,7 +337,7 @@ export class BhavStore {
   }
 
   async chartPrices(history: BhavHistory, candidates: Candidate[], count: number): Promise<Map<string, PricePoint[]>> {
-    if (!Number.isInteger(count) || count < 1 || count > 10) throw new Error('Chart requires between one and ten trading observations');
+    if (!Number.isInteger(count) || count < 1 || count > 31) throw new Error('Chart requires between one and thirty-one trading observations');
     const series = new Map(candidates.map(candidate => [candidate.isin, new Map<string, { close: number; high: number }>()]));
     const collect = (rows: Equity[]) => {
       for (const row of rows) series.get(row.isin)?.set(row.date, { close: row.close, high: row.high });
@@ -337,7 +345,7 @@ export class BhavStore {
     for (const rows of history.contextDays ?? history.days) collect(rows);
     const date = history.current[0]?.date;
     if (date && series.size) {
-      const cutoff = addDays(date, -45);
+      const cutoff = addDays(date, -55);
       for (let day = addDays(history.baseline, -1);
         day >= cutoff && [...series.values()].some(points => points.size < count);
         day = addDays(day, -1)) {
@@ -367,6 +375,8 @@ export function computeInitialSetupScore(metrics: {
   prior5dReturnPercent: number;
   volumeRatio20d: number;
   turnover20dCr: number;
+  gapTodayPercent?: number;
+  upperWickPercent?: number;
   marketBreadthPercent?: number;
 }): number {
   let score = 30;
@@ -386,9 +396,18 @@ export function computeInitialSetupScore(metrics: {
   else if (metrics.tightRange10dPercent > 0 && metrics.tightRange10dPercent <= 15) score += 6;
   else if (metrics.tightRange10dPercent > 22) score -= 10;
 
-  if (metrics.volumeRatio20d >= 1.5 && metrics.volumeRatio20d <= 6) score += 12;
-  else if (metrics.volumeRatio20d > 6 && metrics.volumeRatio20d <= 10) score += 4;
+  if (metrics.volumeRatio20d >= 2 && metrics.volumeRatio20d <= 6) score += 12;
+  else if (metrics.volumeRatio20d > 6 && metrics.volumeRatio20d <= 10) score += 6;
+  else if (metrics.volumeRatio20d >= 1.5 && metrics.volumeRatio20d < 2) score += 4;
+  else if (metrics.volumeRatio20d > 0 && metrics.volumeRatio20d < 1.5) score -= 12;
   else if (metrics.volumeRatio20d > 10) score -= 18;
+
+  if (metrics.gapTodayPercent !== undefined && metrics.gapTodayPercent >= 1.5) score += 12;
+
+  if (metrics.upperWickPercent !== undefined) {
+    if (metrics.upperWickPercent < 0.5) score += 8;
+    else if (metrics.upperWickPercent >= 1.5) score -= 8;
+  }
 
   if (metrics.turnover20dCr >= 50) score += 12;
   else if (metrics.turnover20dCr >= 20) score += 8;
@@ -475,6 +494,10 @@ export function screen(
     const avgTurn20 = prior20.reduce((sum, row) => sum + row.turnover, 0) / prior20.length;
     const volumeRatio20d = avgVol20 > 0 ? roundTwo(current.volume / avgVol20) : roundTwo(current.volume / averageVolume);
     const turnover20dCr = roundTwo((avgTurn20 > 0 ? avgTurn20 : averageTurnover) / 10_000_000);
+    const upperWickPercent = current.close > 0 ? roundTwo(Math.max(0, (current.high - current.close) / current.close) * 100) : undefined;
+    const gapTodayPercent = current.open !== undefined && current.open > 0 && prev.close > 0
+      ? roundTwo(((current.open - prev.close) / prev.close) * 100)
+      : undefined;
     const marketBreadthPercent = history.marketBreadth?.positive10dPercent;
 
     for (const group of ACTIVE_GROUPS) {
@@ -505,6 +528,8 @@ export function screen(
           prior5dReturnPercent,
           volumeRatio20d,
           turnover20dCr,
+          gapTodayPercent,
+          upperWickPercent,
           marketBreadthPercent,
         })
         : undefined;
@@ -526,6 +551,8 @@ export function screen(
         prior20dReturnPercent,
         volumeRatio20d,
         turnover20dCr,
+        ...(gapTodayPercent !== undefined ? { gapTodayPercent } : {}),
+        ...(upperWickPercent !== undefined ? { upperWickPercent } : {}),
         ...(marketBreadthPercent !== undefined ? { marketBreadthPercent } : {}),
         ...(setupScore !== undefined ? { setupScore } : {}),
         priceSignals: calculatePriceSignals(contextSamples, contextDays.length, history.missingDates),

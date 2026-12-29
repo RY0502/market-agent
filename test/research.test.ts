@@ -296,3 +296,48 @@ test('computeSafetyRankScore penalizes negative Milvus history, extended runners
 
   assert.ok(computeSafetyRankScore(compounder) > computeSafetyRankScore(negHistoryExtended));
 });
+
+test('runWithNvidiaModelFallback switches from primary bolt-e4b to lightning-30b-a3b on stall and rethrows if both fail', async () => {
+  const { runWithNvidiaModelFallback } = await import('../src/research.js');
+  const seenModels: string[] = [];
+  const recovered = await runWithNvidiaModelFallback(
+    'TEST',
+    'run-1',
+    360_000,
+    async (timeoutMs, envOverride) => {
+      seenModels.push(envOverride?.NVIDIA_DEEP_AGENT_MODEL ?? '');
+      assert.equal(timeoutMs, 180_000);
+      if (seenModels.length === 1) {
+        const err = new Error('Per-stock research deadline exceeded (180000 ms)');
+        err.name = 'ResearchLimitError';
+        throw err;
+      }
+      return 'ok';
+    },
+    {
+      NVIDIA_DEEP_AGENT_MODEL: 'nvidia/nemotron-3.5-bolt-e4b',
+      NVIDIA_DEEP_AGENT_FALLBACK_MODEL: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    },
+  );
+  assert.equal(recovered, 'ok');
+  assert.deepEqual(seenModels, ['nvidia/nemotron-3.5-bolt-e4b', 'nvidia/nemotron-3.5-lightning-30b-a3b']);
+
+  let calls = 0;
+  await assert.rejects(
+    runWithNvidiaModelFallback(
+      'TEST',
+      'run-2',
+      360_000,
+      async () => {
+        calls++;
+        throw new Error('DEGRADED function cannot be invoked');
+      },
+      {
+        NVIDIA_DEEP_AGENT_MODEL: 'nvidia/nemotron-3.5-bolt-e4b',
+        NVIDIA_DEEP_AGENT_FALLBACK_MODEL: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      },
+    ),
+    /DEGRADED function/,
+  );
+  assert.equal(calls, 2);
+});

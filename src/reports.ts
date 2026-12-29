@@ -89,50 +89,59 @@ function priceChart(prices: PricePoint[], requestedPoints: number): string {
   const bottom = Math.max(0, min - padding);
   const top = max + padding;
   const range = top - bottom || 1;
-  const chartWidth = 340;
-  const chartLeft = 74;
-  const chartHeight = 165;
-  const chartBottom = 195;
+  const chartLeft = 68;
+  const chartWidth = 664;
+  const chartHeight = 178;
+  const chartBottom = 208;
   const x = (index: number) => prices.length === 1 ? chartLeft + chartWidth / 2 : chartLeft + index * chartWidth / (prices.length - 1);
   const y = (value: number) => chartBottom - (value - bottom) / range * chartHeight;
-  const ticks = Array.from({ length: 4 }, (_, index) => {
-    const value = bottom + range * index / 3;
+  const ticks = Array.from({ length: 5 }, (_, index) => {
+    const value = bottom + range * index / 4;
     return `<line x1="${chartLeft}" x2="${chartLeft + chartWidth}" y1="${y(value)}" y2="${y(value)}" class="grid"/>
 <text x="${chartLeft - 8}" y="${y(value) + 4}" text-anchor="end">${escape(number(value))}</text>`;
   }).join('');
   const trend = values.at(-1)! >= values[0]! ? 'up' : 'down';
+  const strokeColor = trend === 'up' ? '#087f5b' : '#c92a2a';
+  const polyPoints = prices.map((point, index) => `${x(index).toFixed(1)},${y(point.close).toFixed(1)}`).join(' ');
+  const areaPoints = `${x(0).toFixed(1)},${chartBottom} ${polyPoints} ${x(prices.length - 1).toFixed(1)},${chartBottom}`;
   const spikeIndex = detectFirstSpikeIndex(prices);
   let spikeElements = '';
   if (spikeIndex !== null) {
     const spikePt = prices[spikeIndex]!;
     const spikeX = x(spikeIndex);
     const spikeY = y(spikePt.close);
-    const textY = spikeY > 35 ? spikeY - 10 : spikeY + 22;
+    const textY = spikeY > 38 ? spikeY - 12 : spikeY + 22;
     let textAnchor = 'middle';
     let textX = spikeX;
-    if (spikeX > chartLeft + chartWidth - 30) {
+    if (spikeX > chartLeft + chartWidth - 36) {
       textAnchor = 'end';
       textX = spikeX - 4;
-    } else if (spikeX < chartLeft + 30) {
+    } else if (spikeX < chartLeft + 36) {
       textAnchor = 'start';
       textX = spikeX + 4;
     }
-    spikeElements = `<circle cx="${spikeX}" cy="${spikeY}" r="6" fill="#d9480f" stroke="#ffffff" stroke-width="2"/>
-<text x="${textX}" y="${textY}" class="spike-label" text-anchor="${textAnchor}" font-weight="bold" fill="#d9480f" font-size="12">⚡ Spike</text>`;
+    spikeElements = `<circle cx="${spikeX.toFixed(1)}" cy="${spikeY.toFixed(1)}" r="6" fill="#d9480f" stroke="#ffffff" stroke-width="2"/>
+<text x="${textX.toFixed(1)}" y="${textY.toFixed(1)}" class="spike-label" text-anchor="${textAnchor}" font-weight="bold" fill="#d9480f" font-size="12">⚡ Spike</text>`;
   }
+  const dotRadius = prices.length > 12 ? 2.5 : 4;
+  // Show at most ~8 evenly spaced X-axis dates (always first & last) so 1-month charts stay clean and legible
+  const maxLabels = 8;
+  const labelStep = prices.length > maxLabels ? Math.ceil((prices.length - 1) / (maxLabels - 1)) : 1;
   const dateLabels = prices.map((point, index) => {
+    const isEdge = index === 0 || index === prices.length - 1;
+    if (!isEdge && index % labelStep !== 0) return '';
+    if (!isEdge && prices.length - 1 - index < Math.ceil(labelStep / 2)) return '';
     const xPos = x(index);
     const label = point.date.slice(5).split('-').reverse().join('/');
-    // For 10+ points, rotate labels to avoid overlap
-    if (prices.length > 6) {
-      return `<text x="${xPos}" y="221" text-anchor="end" transform="rotate(-45,${xPos},216)" font-size="10">${escape(label)}</text>`;
-    }
-    return `<text x="${xPos}" y="221" text-anchor="middle">${escape(label)}</text>`;
+    const anchor = index === 0 ? 'start' : index === prices.length - 1 ? 'end' : 'middle';
+    return `<text x="${xPos.toFixed(1)}" y="232" text-anchor="${anchor}" font-size="11">${escape(label)}</text>`;
   }).join('');
-  return `<svg viewBox="0 0 460 250" role="img" aria-labelledby="chart-title chart-desc">
-<title id="chart-title">Daily closing prices</title><desc id="chart-desc">${escape(prices.map(point => `${point.date}: INR ${number(point.close)}`).join('; '))}</desc>
-${ticks}<polyline fill="none" class="line ${trend}" points="${prices.map((point, index) => `${x(index)},${y(point.close)}`).join(' ')}"/>
-${prices.map((point, index) => `<circle class="${trend}" cx="${x(index)}" cy="${y(point.close)}" r="4"/>`).join('')}
+  return `<svg viewBox="0 0 760 260" role="img" aria-labelledby="chart-title chart-desc">
+<defs><linearGradient id="ltp-area-${trend}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${strokeColor}" stop-opacity="0.16"/><stop offset="100%" stop-color="${strokeColor}" stop-opacity="0.01"/></linearGradient></defs>
+<title id="chart-title">Daily closing prices (1-month trend)</title><desc id="chart-desc">${escape(prices.map(point => `${point.date}: INR ${number(point.close)}`).join('; '))}</desc>
+${ticks}<polygon points="${areaPoints}" fill="url(#ltp-area-${trend})"/>
+<polyline fill="none" class="line ${trend}" points="${polyPoints}" style="stroke-width:2.2"/>
+${prices.map((point, index) => `<circle class="${trend}" cx="${x(index).toFixed(1)}" cy="${y(point.close).toFixed(1)}" r="${dotRadius}"/>`).join('')}
 ${spikeElements}
 ${dateLabels}
 </svg><p class="muted">${prices.length} observed trading session${prices.length === 1 ? '' : 's'}${prices.length < requestedPoints ? ` of ${requestedPoints} requested; earlier observations were unavailable within retained history/download limits` : ''}. Missing archives are skipped; actual session dates are shown without interpolation. Points are equally spaced observations, not equal calendar intervals. Linear price axis; the vertical scale does not necessarily start at zero.${spikeIndex !== null ? '<br/><strong style="color:#d9480f;display:inline-block;margin-top:4px">⚡ First ≥5% rise between observed closes in this window; not necessarily one trading day.</strong>' : ''}<br><strong>Note:</strong> This graph and the table use daily closing prices. The separate screen-period change compares endpoint intraday highs (gainers) or lows (losers), not an achievable investment return.</p>`;
@@ -141,7 +150,7 @@ ${dateLabels}
 function priceTable(prices: PricePoint[], gain: number | null): string {
   const recent = prices.slice(-5);
   return `<div style="display:flex;gap:20px;flex-wrap:wrap;align-items:flex-start">
-<div class="table-wrap" style="flex:1;min-width:220px"><div class="muted" style="font-weight:600;margin-bottom:6px">Daily closing prices (not live LTP)</div><table><thead><tr><th>Date</th><th>Close (INR)</th></tr></thead><tbody>${prices.map(point =>
+<div class="table-wrap" style="flex:1;min-width:220px;max-height:280px;overflow-y:auto;border:1px solid #e5eaf0;border-radius:8px;padding:0 8px"><div class="muted" style="font-weight:600;padding:8px 0 4px;position:sticky;top:0;background:white">Daily closing prices (not live LTP)</div><table><thead><tr><th>Date</th><th>Close (INR)</th></tr></thead><tbody>${prices.map(point =>
     `<tr><td>${escape(point.date)}</td><td>${money(point.close)}</td></tr>`).join('')}</tbody></table></div>
 <div style="flex:0 0 200px;background:#f3f6fa;border-radius:8px;padding:14px;text-align:center">
 <div class="muted">Closing-price change across ${recent.length} observation${recent.length === 1 ? '' : 's'}</div>
@@ -304,7 +313,7 @@ function laymanQuickTake(stock: RankedStock): string {
 export function renderStockReport(
   stock: RankedStock, runId: string, prices: PricePoint[], requestedPoints: number, createdAt: string, expiresAt: string,
 ): string {
-  if (!Number.isInteger(requestedPoints) || requestedPoints < 1 || requestedPoints > 10 || prices.length > requestedPoints) {
+  if (!Number.isInteger(requestedPoints) || requestedPoints < 1 || requestedPoints > 31 || prices.length > requestedPoints) {
     throw new Error('Invalid report chart length');
   }
   const ordered = [...prices].sort((a, b) => a.date.localeCompare(b.date));

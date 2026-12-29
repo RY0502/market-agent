@@ -269,14 +269,18 @@ export function createMilvusService(env: {
   MILVUS_ADDRESS?: string;
   MILVUS_TOKEN?: string;
   MILVUS_COLLECTION_NAME?: string;
-  MILVUS_SIMILARITY_THRESHOLD?: number;
+  MILVUS_DIMENSION?: number | string;
+  MILVUS_SIMILARITY_THRESHOLD?: number | string;
 } = process.env): MilvusService | null {
   const address = env.MILVUS_URI || env.MILVUS_ADDRESS;
   if (!address) return null;
+  const parsedDim = env.MILVUS_DIMENSION !== undefined ? Number(env.MILVUS_DIMENSION) : 768;
+  const parsedThreshold = env.MILVUS_SIMILARITY_THRESHOLD !== undefined ? Number(env.MILVUS_SIMILARITY_THRESHOLD) : 0.68;
   return new MilvusService({
     address,
     token: env.MILVUS_TOKEN,
-    collectionName: env.MILVUS_COLLECTION_NAME || 'market_insights',
-    similarityThreshold: env.MILVUS_SIMILARITY_THRESHOLD ?? 0.82,
+    collectionName: env.MILVUS_COLLECTION_NAME || 'market_insights_cf',
+    dimension: Number.isFinite(parsedDim) && parsedDim > 0 ? parsedDim : 768,
+    similarityThreshold: Number.isFinite(parsedThreshold) ? parsedThreshold : 0.68,
   });
 }

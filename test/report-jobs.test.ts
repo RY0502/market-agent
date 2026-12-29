@@ -39,7 +39,7 @@ for (const lookback of [2, 3, 30]) {
         assert.equal(enriched, reports);
         assert.equal(stock.research.assessment.profitProbability, 'medium');
         if (failUpload) throw new Error('Cloudflare upload unavailable');
-        assert.equal(count, 10);
+        assert.equal(count, 22);
         assert.equal(prices.length, count);
         assert.equal(prices.at(-1)!.date, date);
         return reportReference(stock.candidate.symbol, runId);
@@ -130,7 +130,7 @@ test('jobs retry failed research once during widespread outage and flag persiste
     assert.ok(saved.stockOutcomes!.every(s => s.profitProbability === 'high'));
   } finally { await jobs1.wait(); await rm(root1, { recursive: true }); }
 
-  // Case 2: Persistent outage sets allNullAlert = true after retry
+  // Case 2: Persistent outage aborts after 1-stock probe and sets allNullAlert = true
   const root2 = await mkdtemp(path.join(os.tmpdir(), 'outage-persist-'));
   const jobs2 = new Jobs({
     root: root2,
@@ -149,7 +149,38 @@ test('jobs retry failed research once during widespread outage and flag persiste
     await jobs2.wait();
     const saved = (await jobs2.get(job.id))!;
     assert.equal(saved.status, 'completed', saved.error);
-    assert.equal(saved.retriedSymbols?.length, 2);
+    assert.equal(saved.retriedSymbols?.length, 1, 'Must abort retry after 1 failed probe stock');
     assert.equal(saved.allNullAlert, true);
   } finally { await jobs2.wait(); await rm(root2, { recursive: true }); }
+
+  // Case 3: Timeout outages (ResearchLimitError) skip retry completely to avoid multi-hour hangs
+  const root3 = await mkdtemp(path.join(os.tmpdir(), 'outage-timeout-'));
+  const timeoutAttempts = new Map<string, number>();
+  const jobs3 = new Jobs({
+    root: root3,
+    screeningConfig: () => loadScreeningConfig({ LOOKBACK_DAYS: '3' }),
+    researchRetryDelayMs: 0,
+    resetFrameworkState: async () => {},
+    request: async () => { throw new Error('All bhavcopies cached'); },
+    researcher: () => async c => {
+      timeoutAttempts.set(c.symbol, (timeoutAttempts.get(c.symbol) ?? 0) + 1);
+      const err = new Error('Per-stock research deadline exceeded (360000 ms)');
+      err.name = 'ResearchLimitError';
+      throw err;
+    },
+    report: async (stock, runId) => reportReference(stock.candidate.symbol, runId),
+    publish: async () => {},
+  });
+  try {
+    await jobs3.initialize();
+    await seedPair(root3);
+    const job = await jobs3.start(date);
+    await jobs3.wait();
+    const saved = (await jobs3.get(job.id))!;
+    assert.equal(saved.status, 'completed', saved.error);
+    assert.equal(saved.retriedSymbols, undefined, 'Timeout errors must not trigger sequential retry');
+    assert.equal(saved.allNullAlert, true);
+    assert.equal(timeoutAttempts.get('ALPHA'), 1);
+    assert.equal(timeoutAttempts.get('BETA'), 1);
+  } finally { await jobs3.wait(); await rm(root3, { recursive: true }); }
 });

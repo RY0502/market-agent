@@ -55,7 +55,7 @@ test('responsive script-free HTML escapes all narrative content, preserves Unsur
   ]) {
     const html = render(item, points);
     assert.match(html, /name="viewport"/);
-    assert.match(html, /viewBox="0 0 460 250"/);
+    assert.match(html, /viewBox="0 0 760 260"/);
     assert.match(html, />Unsure</);
     assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
     assert.match(html, /&lt;script&gt;/);
@@ -65,7 +65,7 @@ test('responsive script-free HTML escapes all narrative content, preserves Unsur
   assert.match(render(item, [], 2), /No daily closing-price observations/);
   assert.throws(() => render(item, [{ date: '2026-10-26', close: NaN }]), /Invalid report price/);
   assert.throws(() => render(item, [{ date: '2026-10-27', close: 500 }]), /chart dates/);
-  assert.throws(() => render(item, [], 11), /chart length/);
+  assert.throws(() => render(item, [], 32), /chart length/);
 });
 
 test('report keys distinguish run, group and encoded NSE symbols and reject unsafe identities/origins', () => {
@@ -228,4 +228,21 @@ test('clean_close reports replace legacy high-to-high labels with close-to-close
   assert.match(html, /Ranked by profit probability, setup safety score/);
   assert.match(html, /Prior Miss Warning \(2x negative\)/);
   assert.doesNotMatch(html, /Gain between high to highs in the period/);
+});
+
+test('1-month chart (22 trading sessions) renders sparse labels, area fill, scrollable table, and spike on displayed window', () => {
+  const item = stock();
+  const points = Array.from({ length: 22 }, (_, i) => ({
+    date: `2026-10-${String(1 + i).padStart(2, '0')}`,
+    close: i < 10 ? 500 : i === 10 ? 535 : 535 + (i - 10) * 2,
+  }));
+  const html = render(item, points, 22);
+  assert.match(html, /viewBox="0 0 760 260"/);
+  assert.match(html, /ltp-area-up/);
+  assert.match(html, /⚡ Spike/);
+  assert.match(html, /22 observed trading sessions/);
+  assert.match(html, /max-height:280px;overflow-y:auto/);
+  // Sparse X-axis labels keep the 1-month chart readable (far fewer than 22 text labels at y="232")
+  const xLabels = [...html.matchAll(/y="232"/g)];
+  assert.ok(xLabels.length >= 4 && xLabels.length <= 9, `Expected 4-9 sparse labels, got ${xLabels.length}`);
 });

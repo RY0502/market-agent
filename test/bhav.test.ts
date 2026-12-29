@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { BhavStore, MissingBhavcopy, UnavailableHistory, archiveUrl, fallbackArchiveUrl, parseBhav, parseBhavDate, screen, shortlist, shouldSuppressRepeat } from '../src/bhav.js';
+import { BhavStore, MissingBhavcopy, UnavailableHistory, archiveUrl, computeInitialSetupScore, fallbackArchiveUrl, parseBhav, parseBhavDate, screen, shortlist, shouldSuppressRepeat } from '../src/bhav.js';
 import { loadProductionScreeningConfig, loadScreeningConfig } from '../src/screening.js';
 import { addDays, dateValue, monthsBefore, todayIST } from '../src/dates.js';
 import { initializeStorage, prune } from '../src/storage.js';
@@ -591,4 +591,34 @@ test('shouldSuppressRepeat keeps fresh 1st-repeat leaders and blocks exhausted, 
   assert.equal(shouldSuppressRepeat({ recentRepeatCount: 1, prior5dReturnPercent: 12.5 }, 45), true, 'Extended repeat blocked');
   assert.equal(shouldSuppressRepeat({ recentRepeatCount: 1, prior5dReturnPercent: 1.0 }, 4.93), true, 'Low-PE cyclical repeat blocked');
   assert.equal(shouldSuppressRepeat({ recentRepeatCount: 2, prior5dReturnPercent: 1.0 }, 60), true, 'Multi-repeat blocked');
+});
+
+test('computeInitialSetupScore rewards gap-up holding, tight upper wick, and strong volume while penalizing low-volume drift', () => {
+  const strongNextDay = computeInitialSetupScore({
+    closeChange1dPercent: 5.5,
+    closeLocInRange: 0.72,
+    tightRange10dPercent: 14,
+    prior5dReturnPercent: 3.5,
+    volumeRatio20d: 3.5,
+    turnover20dCr: 12,
+    gapTodayPercent: 2.0,
+    upperWickPercent: 0.25,
+  });
+  const weakDrift = computeInitialSetupScore({
+    closeChange1dPercent: 5.5,
+    closeLocInRange: 0.72,
+    tightRange10dPercent: 14,
+    prior5dReturnPercent: 3.5,
+    volumeRatio20d: 1.1,
+    turnover20dCr: 12,
+    gapTodayPercent: 0.0,
+    upperWickPercent: 2.1,
+  });
+  assert.ok(strongNextDay >= weakDrift + 40, `Expected strong (${strongNextDay}) to outscore weak drift (${weakDrift}) by >=40`);
+});
+
+test('parseBhav captures optional open price from modern CSV without breaking fixtures lacking open', () => {
+  const modernWithOpen = 'TradDt,FinInstrmTp,ISIN,TckrSymb,SctySrs,FinInstrmNm,OpnPric,ClsPric,HghPric,LwPric,TtlTradgVol,TtlTrfVal\n2026-12-28,STK,INE001A01001,GAPUP,EQ,Gap Up Ltd,510,530,532,508,100000,52000000';
+  const parsed = parseBhav(modernWithOpen, '2026-12-28');
+  assert.equal(parsed[0]!.open, 510);
 });

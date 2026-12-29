@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { createClient } from '@supabase/supabase-js';
-import { callTextLlm, FreeTierEmbeddings } from 'freetier-deepagent-framework';
+import { callTextLlm } from 'freetier-deepagent-framework';
+import { CloudflareEmbeddings } from './embeddings.js';
 import { addDays } from './dates.js';
 import { BhavStore, MissingBhavcopy, type Equity } from './bhav.js';
 import { MilvusService, type MarketInsight } from './milvus.js';
@@ -351,7 +352,7 @@ export async function evaluatePreviousRun(
   options: EvaluatePreviousRunOptions,
 ): Promise<EvaluationSummary> {
   const thresholdPct = options.thresholdPct ?? 5.0;
-  const similarityThreshold = options.similarityThreshold ?? 0.50;
+  const similarityThreshold = options.similarityThreshold ?? 0.68;
   const request = options.request ?? fetch;
 
   const supabase = createClient(options.supabaseUrl, options.supabaseKey, {
@@ -460,7 +461,7 @@ export async function evaluatePreviousRun(
 
   console.log(`[Prediction Accuracy] Evaluating ${candidatesToEvaluate.length} past predicted stocks (short-term)...`);
 
-  const embeddings = options.embeddings ?? new FreeTierEmbeddings();
+  const embeddings = options.embeddings ?? new CloudflareEmbeddings();
   const searchExa = options.exaSearch ?? (q => queryExaNews(q, undefined, request));
   const runLlm = options.textLlm ?? (input => callTextLlm(input));
 
