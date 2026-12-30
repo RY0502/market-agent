@@ -83,3 +83,22 @@ test('without proxy API key, direct 403 is returned untouched', async () => {
   const res = await fn('https://example.com/file.csv');
   assert.equal(res.status, 403);
 });
+
+test('each proxy attempt receives a fresh non-aborted timeout signal even if caller signal timed out', async () => {
+  const seenAborted: boolean[] = [];
+  const fn = createRotatingProxyFetch({
+    apiKey: 'tok',
+    maxProxyAttempts: 2,
+    listProxies: async () => fakeProxies,
+    directFetch: async () => { throw new DOMException('Timed out', 'TimeoutError'); },
+    createDispatcher: () => ({ close: async () => {} }),
+    proxyFetch: async (_input, init) => {
+      seenAborted.push(Boolean(init?.signal?.aborted));
+      return new Response('ok', { status: 200 });
+    },
+  });
+  const expired = AbortSignal.abort(new DOMException('Caller timed out', 'TimeoutError'));
+  const res = await fn('https://example.com/file.csv', { signal: expired });
+  assert.equal(res.status, 200);
+  assert.deepEqual(seenAborted, [false]);
+});

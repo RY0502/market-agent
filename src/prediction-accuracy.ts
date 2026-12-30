@@ -4,7 +4,7 @@ import { createClient } from '@supabase/supabase-js';
 import { callTextLlm } from 'freetier-deepagent-framework';
 import { CloudflareEmbeddings } from './embeddings.js';
 import { addDays } from './dates.js';
-import { BhavStore, MissingBhavcopy, type Equity } from './bhav.js';
+import { BhavStore, MissingBhavcopy, detectSplitFactor, parseBhav, type Equity } from './bhav.js';
 import { MilvusService, type MarketInsight } from './milvus.js';
 import { queryExaNews } from './exa.js';
 
@@ -134,6 +134,113 @@ export interface EvaluatePreviousRunOptions {
   dataDir?: string;
 }
 
+export interface ForwardPathMetrics {
+  endClose: number;
+  endCloseGainPct: number;
+  endCloseRsGain: number;
+  maxHigh: number;
+  maxHighGainPct: number;
+  maxClose: number;
+  maxCloseGainPct: number;
+  maxCloseRsGain: number;
+  minLow: number;
+  maePct: number;
+  daysObserved: number;
+  hadSplit: boolean;
+}
+
+/**
+ * Evaluate a stock's forward price path from `entryPrice` (at `t0`) across all observed trading
+ * bars after `t0`, scaling post-split/bonus bars back onto `t0`'s share basis so corporate actions
+ * do not manufacture fake crashes.
+ */
+export function evaluateForwardPath(entryPrice: number, pathBars: Equity[]): ForwardPathMetrics {
+  if (!pathBars.length || !(entryPrice > 0)) {
+    throw new Error('Forward path evaluation requires positive entry price and at least one bar');
+  }
+  const sorted = [...pathBars].sort((a, b) => a.date.localeCompare(b.date));
+  let cumMult = 1;
+  let hadSplit = false;
+  let prevRef: Pick<Equity, 'close'> = { close: entryPrice };
+
+  let maxHigh = -Infinity;
+  let maxClose = -Infinity;
+  let minLow = Infinity;
+  let endClose = entryPrice;
+
+  for (const bar of sorted) {
+    const splitFactor = detectSplitFactor(prevRef, bar);
+    if (splitFactor !== null) {
+      cumMult = cumMult / splitFactor;
+      hadSplit = true;
+    }
+    const adjHigh = bar.high * cumMult;
+    const adjLow = bar.low * cumMult;
+    const adjClose = bar.close * cumMult;
+    if (adjHigh > maxHigh) maxHigh = adjHigh;
+    if (adjClose > maxClose) maxClose = adjClose;
+    if (adjLow < minLow) minLow = adjLow;
+    endClose = adjClose;
+    prevRef = { close: bar.close };
+  }
+
+  return {
+    endClose,
+    endCloseGainPct: ((endClose - entryPrice) / entryPrice) * 100,
+    endCloseRsGain: endClose - entryPrice,
+    maxHigh,
+    maxHighGainPct: ((maxHigh - entryPrice) / entryPrice) * 100,
+    maxClose,
+    maxCloseGainPct: ((maxClose - entryPrice) / entryPrice) * 100,
+    maxCloseRsGain: maxClose - entryPrice,
+    minLow,
+    maePct: ((minLow - entryPrice) / entryPrice) * 100,
+    daysObserved: sorted.length,
+    hadSplit,
+  };
+}
+
+/**
+ * Load locally cached bhavcopies strictly between `afterDate` (exclusive) and `endDate` (exclusive)
+ * without making network calls, then append `endEquities` at `endDate`.
+ */
+export function loadCachedPathBySymbol(
+  dataDir: string | undefined,
+  afterDate: string,
+  endDate: string,
+  endEquities: Equity[],
+): Map<string, Equity[]> {
+  const bySymbol = new Map<string, Equity[]>();
+  const appendDay = (rows: Equity[]) => {
+    for (const eq of rows) {
+      const key = eq.symbol.trim().toUpperCase();
+      let list = bySymbol.get(key);
+      if (!list) { list = []; bySymbol.set(key, list); }
+      list.push(eq);
+    }
+  };
+  if (dataDir && afterDate < endDate) {
+    const isinMap = new Map<string, string>();
+    const bhavDir = path.join(dataDir, 'bhav');
+    let d = addDays(afterDate, 1);
+    let guard = 0;
+    while (d < endDate && guard < 60) {
+      guard++;
+      const file = path.join(bhavDir, `${d}.csv`);
+      if (existsSync(file)) {
+        try {
+          appendDay(parseBhav(readFileSync(file, 'utf8'), d, isinMap));
+        } catch {
+          // Skip malformed cached day rather than aborting evaluation
+        }
+      }
+      d = addDays(d, 1);
+    }
+  }
+  appendDay(endEquities);
+  return bySymbol;
+}
+
 interface CandidateToProcess {
   row: PastPredictionRow;
   symbol: string;
@@ -142,6 +249,7 @@ interface CandidateToProcess {
   isCorrect: boolean;
   horizon: 'short_term' | 'positional_30d';
   daysElapsed?: number;
+  path?: ForwardPathMetrics;
 }
 
 async function processEvaluationCandidates(
@@ -169,20 +277,22 @@ async function processEvaluationCandidates(
   const batchSize = 3;
   for (let i = 0; i < candidates.length; i += batchSize) {
     const batch = candidates.slice(i, i + batchSize);
-    await Promise.all(batch.map(async ({ row, symbol, equity: eq, gainPct, isCorrect, horizon, daysElapsed }) => {
+  await Promise.all(batch.map(async ({ row, symbol, equity: eq, gainPct, isCorrect, horizon, daysElapsed, path: fwdPath }) => {
       try {
         if (isCorrect) correctCount++;
 
+        const endClose = fwdPath?.endClose ?? eq.close;
+        const maxHigh = fwdPath?.maxHigh ?? eq.high;
         const itemResult: PredictionEvaluationResult = {
           symbol,
           name: row.name,
           predictedProbability: row.profit_probability!,
           prevClose: row.price,
-          currentHigh: eq.high,
+          currentHigh: Math.round(maxHigh * 100) / 100,
           gainPct: Math.round(gainPct * 100) / 100,
           isCorrect,
           horizon,
-          absoluteGain: Math.round((eq.high - row.price) * 100) / 100,
+          absoluteGain: Math.round(((horizon === 'positional_30d' ? (fwdPath?.maxClose ?? eq.close) : maxHigh) - row.price) * 100) / 100,
         };
 
         // Exa analysis & Milvus learning only for stocks predicted >= 1 month earlier (>= 28 days)
@@ -219,7 +329,7 @@ async function processEvaluationCandidates(
                 ? `You are a financial market analyst evaluating 30-day positional momentum performance.
 Stock: ${row.name} (${symbol})
 Initial Recommendation Price: INR ${row.price}
-Current High/Price after ~${daysElapsed ?? 30} days: INR ${eq.high} (30-day move: ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}%, Absolute Delta: INR ${Math.round(eq.high - row.price)})
+Current High/Price after ~${daysElapsed ?? 30} days: INR ${maxHigh.toFixed(2)} (30-day move: ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}%, Absolute Delta: INR ${Math.round((fwdPath?.maxClose ?? eq.close) - row.price)}${fwdPath?.hadSplit ? ', split-adjusted' : ''})
 Predicted Outlook was: ${row.profit_probability} (30-day Outcome: ${isCorrect ? 'Profitable / Correct' : 'Unprofitable / Incorrect'})
 
 Recent news / context:
@@ -307,10 +417,14 @@ Return ONLY a JSON object:
           } else {
             try {
               const outcome: 'positive' | 'negative' = isCorrect ? 'positive' : 'negative';
-              const closeGainPct = row.price > 0 ? ((eq.close - row.price) / row.price) * 100 : gainPct;
+              const closeGainPct = fwdPath?.endCloseGainPct ?? (row.price > 0 ? ((endClose - row.price) / row.price) * 100 : gainPct);
+              const maxCloseGainPct = fwdPath?.maxCloseGainPct ?? closeGainPct;
+              const maxClose = fwdPath?.maxClose ?? endClose;
+              const splitNote = fwdPath?.hadSplit ? ' [split-adjusted]' : '';
+              const windowNote = fwdPath && fwdPath.daysObserved > 1 ? ` over ${fwdPath.daysObserved} trading days` : '';
               const outcomeDesc = isCorrect
-                ? `Achieved short-term profit accuracy (${closeGainPct >= 0 ? '+' : ''}${closeGainPct.toFixed(2)}% close, peak ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% from base INR ${row.price} to high INR ${eq.high}, close INR ${eq.close}), satisfying the profit threshold.`
-                : `Missed short-term profit target (${closeGainPct >= 0 ? '+' : ''}${closeGainPct.toFixed(2)}% close, peak ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% from base INR ${row.price} to high INR ${eq.high}, close INR ${eq.close}), failing the profit threshold.`;
+                ? `Achieved short-term profit accuracy (${closeGainPct >= 0 ? '+' : ''}${closeGainPct.toFixed(2)}% end close, best close ${maxCloseGainPct >= 0 ? '+' : ''}${maxCloseGainPct.toFixed(2)}%, peak ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% from base INR ${row.price} to high INR ${maxHigh.toFixed(2)}, best close INR ${maxClose.toFixed(2)}, end close INR ${endClose.toFixed(2)}${splitNote}${windowNote}), satisfying the profit threshold.`
+                : `Missed short-term profit target (${closeGainPct >= 0 ? '+' : ''}${closeGainPct.toFixed(2)}% end close, best close ${maxCloseGainPct >= 0 ? '+' : ''}${maxCloseGainPct.toFixed(2)}%, peak ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% from base INR ${row.price} to high INR ${maxHigh.toFixed(2)}, best close INR ${maxClose.toFixed(2)}, end close INR ${endClose.toFixed(2)}${splitNote}${windowNote}), failing the profit threshold.`;
 
               const shortTermFact = `${row.name} (${symbol}): Short-term price movement from bhavcopy data showed ${closeGainPct >= 0 ? '+' : ''}${closeGainPct.toFixed(2)}% close / ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% peak return (${outcomeDesc}) following previous ${row.profit_probability} outlook. Traded turnover: INR ${(eq.turnover / 10_000_000).toFixed(2)} Cr.`;
               const category = 'Short-Term Price Movement Fact';
@@ -318,14 +432,14 @@ Return ONLY a JSON object:
               itemResult.category = category;
 
               if (options.milvusService) {
-                const vector = await options.embeddings.embedQuery(shortTermFact);
-                const matchedInsight = await options.milvusService.searchInsight(vector, 1, options.similarityThreshold, 'short_term');
-
-                if (matchedInsight) {
-                  await options.milvusService.fortifyInsight(matchedInsight, symbol, options.currentDate, shortTermFact, vector, 'short_term', outcome);
-                  itemResult.fortified = true;
-                  fortifiedCount++;
-                } else {
+                // Keep short-term empirical facts strictly isolated per (symbol, date);
+                // never vector-merge unrelated stocks into one record or overwrite another stock's outcome.
+                const existing = typeof options.milvusService.searchBySymbol === 'function'
+                  ? await options.milvusService.searchBySymbol(symbol, 'short_term', 25)
+                  : [];
+                const alreadyStoredForDate = existing.some(entry => entry.last_observed_date === options.currentDate);
+                if (!alreadyStoredForDate) {
+                  const vector = await options.embeddings.embedQuery(shortTermFact);
                   await options.milvusService.insertInsight(vector, shortTermFact, category, options.currentDate, symbol, 'short_term', outcome);
                   itemResult.inserted = true;
                   insertedCount++;
@@ -420,6 +534,10 @@ export async function evaluatePreviousRun(
     equities.map(e => [e.symbol.trim().toUpperCase(), e]),
   );
 
+  const dataDir = options.dataDir ?? options.bhavStore?.root;
+  const previousRunDate = previousRunUpdatedAt.slice(0, 10);
+  const shortTermPaths = loadCachedPathBySymbol(dataDir, previousRunDate, options.currentDate, equities);
+
   const candidatesToEvaluate: CandidateToProcess[] = [];
 
   for (const row of pastRows) {
@@ -437,15 +555,16 @@ export async function evaluatePreviousRun(
     const prevClose = row.price;
     if (!prevClose || prevClose <= 0) continue;
 
-    const currentHigh = eq.high;
-    const gainPct = ((currentHigh - prevClose) / prevClose) * 100;
-    const closeGainPct = ((eq.close - prevClose) / prevClose) * 100;
+    const pathBars = shortTermPaths.get(symbol) ?? [eq];
+    const fwd = evaluateForwardPath(prevClose, pathBars);
+    const gainPct = fwd.maxHighGainPct;
+    const closeGainPct = fwd.endCloseGainPct;
 
     let isCorrect = false;
     if (prob === 'high' || prob === 'medium') {
-      isCorrect = gainPct >= thresholdPct && closeGainPct > 0;
+      isCorrect = fwd.maxCloseGainPct >= thresholdPct || (fwd.maxHighGainPct >= thresholdPct && closeGainPct > 0);
     } else if (prob === 'low') {
-      isCorrect = eq.close <= prevClose && currentHigh <= prevClose;
+      isCorrect = fwd.endClose <= prevClose && fwd.maxHigh <= prevClose;
     }
 
     candidatesToEvaluate.push({
@@ -456,6 +575,7 @@ export async function evaluatePreviousRun(
       isCorrect,
       horizon: 'short_term',
       daysElapsed: previousRunDaysElapsed,
+      path: fwd,
     });
   }
 
@@ -465,7 +585,6 @@ export async function evaluatePreviousRun(
   const searchExa = options.exaSearch ?? (q => queryExaNews(q, undefined, request));
   const runLlm = options.textLlm ?? (input => callTextLlm(input));
 
-  const dataDir = options.dataDir ?? options.bhavStore?.root;
   const evaluationRegistry = loadEvaluationRegistry(dataDir);
 
   const evaluationContext = {
@@ -519,6 +638,7 @@ export async function evaluatePreviousRun(
           const posCandidatesToEvaluate: CandidateToProcess[] = [];
           const posThresholdPct = options.positionalThresholdPct ?? 10.0;
           const posMinRupeesGain = options.positionalMinRupeesGain ?? 100;
+          const posPaths = loadCachedPathBySymbol(dataDir, posUpdatedAt.slice(0, 10), options.currentDate, equities);
 
           for (const row of posPastRows) {
             const symbol = extractSymbolFromReportUrl(row.report_url);
@@ -533,15 +653,15 @@ export async function evaluatePreviousRun(
             const prevClose = row.price;
             if (!prevClose || prevClose <= 0) continue;
 
-            const currentClose = eq.close;
-            const gainPct = ((currentClose - prevClose) / prevClose) * 100;
-            const rsGain = currentClose - prevClose;
+            const fwd = evaluateForwardPath(prevClose, posPaths.get(symbol) ?? [eq]);
+            const gainPct = fwd.maxCloseGainPct;
+            const rsGain = fwd.maxCloseRsGain;
 
             let isCorrect = false;
             if (prob === 'high' || prob === 'medium') {
               isCorrect = gainPct >= posThresholdPct || rsGain >= posMinRupeesGain;
             } else if (prob === 'low') {
-              isCorrect = currentClose <= prevClose;
+              isCorrect = fwd.endClose <= prevClose;
             }
 
             posCandidatesToEvaluate.push({
@@ -552,6 +672,7 @@ export async function evaluatePreviousRun(
               isCorrect,
               horizon: 'positional_30d',
               daysElapsed,
+              path: fwd,
             });
           }
 

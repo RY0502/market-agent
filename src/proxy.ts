@@ -183,7 +183,8 @@ export function createRotatingProxyFetch(options: ProxyFetchOptions = {}): typeo
           ...init,
           method: init?.method ?? 'GET',
           headers: mergeHeaders(init?.headers, ua),
-          signal: init?.signal ?? AbortSignal.timeout(timeoutMs),
+          // Give every proxy attempt its own fresh timeout so an earlier timeout never aborts subsequent retries.
+          signal: AbortSignal.timeout(timeoutMs),
           dispatcher,
         } as RequestInit);
 

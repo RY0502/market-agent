@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { assessmentSchema, computeSafetyRankScore, LiveEvidence, rankStocks, refreshClassification, selectStocks, validateAssessment } from '../src/research.js';
+import { assessmentSchema, computeSafetyRankScore, filterPureSymbolInsights, LiveEvidence, rankStocks, refreshClassification, selectStocks, validateAssessment } from '../src/research.js';
 import { shortlist } from '../src/bhav.js';
 import { ACTIVE_GROUPS } from '../src/screening.js';
 import { publicationRow } from '../src/publish.js';
@@ -340,4 +340,14 @@ test('runWithNvidiaModelFallback switches from primary bolt-e4b to lightning-30b
     /DEGRADED function/,
   );
   assert.equal(calls, 2);
+});
+
+test('filterPureSymbolInsights excludes legacy cross-stock-merged Milvus records', () => {
+  const rows = [
+    { id: 1, example_stocks: 'MOTILALOFS', text: 'Pure record' },
+    { id: 2, example_stocks: 'BONFIG, MOTILALOFS', text: 'Collided record' },
+    { id: 3, example_stocks: 'MOTILALOFS, OTHER', text: 'Collided record 2' },
+    { id: 4, example_stocks: 'OTHER', text: 'Different stock' },
+  ];
+  assert.deepEqual(filterPureSymbolInsights(rows, 'MOTILALOFS').map(r => r.id), [1]);
 });

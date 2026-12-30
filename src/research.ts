@@ -745,6 +745,24 @@ export async function runWithNvidiaModelFallback<T>(
   }
 }
 
+/**
+ * Filter Milvus short-term symbol lookup results to records belonging exclusively to `symbol`,
+ * ignoring legacy cross-stock-merged rows whose `example_stocks` list multiple tickers.
+ */
+export function filterPureSymbolInsights<T extends { example_stocks?: string; text?: string }>(
+  entries: T[],
+  symbol: string,
+): T[] {
+  const safeSymbol = symbol.trim().toUpperCase();
+  return entries.filter(entry => {
+    const stocks = String(entry.example_stocks ?? '')
+      .split(',')
+      .map(s => s.trim().toUpperCase())
+      .filter(Boolean);
+    return stocks.length === 1 && stocks[0] === safeSymbol;
+  });
+}
+
 export function createResearcher(root: string, runId: string): Researcher {
   const limits = researchLimitsSchema.parse(process.env);
   const extension = import.meta.url.endsWith('.ts') ? 'ts' : 'js';
@@ -754,15 +772,17 @@ export function createResearcher(root: string, runId: string): Researcher {
       try {
         const emb = new CloudflareEmbeddings();
 
-        // 1. Query Milvus directly by exact symbol first for short-term empirical track record
-        const stHistory = await milvus.searchBySymbol(candidate.symbol, 'short_term', 15);
+        // 1. Query Milvus directly by exact symbol first for short-term empirical track record,
+        // ignoring legacy records that collided across multiple unrelated stocks.
+        const rawStHistory = await milvus.searchBySymbol(candidate.symbol, 'short_term', 15);
+        const stHistory = filterPureSymbolInsights(rawStHistory, candidate.symbol);
         let posCount = 0;
         let negCount = 0;
         if (stHistory.length > 0) {
           for (const entry of stHistory) {
             const isNeg = entry.outcome === 'negative' ||
               (/Missed\b|failing the profit threshold/i.test(entry.text) && entry.outcome !== 'positive');
-            // Count 1 per distinct evaluation record so multi-stock fortification counts do not inflate a single stock
+            // Count 1 per distinct single-stock evaluation record.
             if (isNeg) negCount += 1;
             else posCount += 1;
           }
@@ -770,25 +790,19 @@ export function createResearcher(root: string, runId: string): Researcher {
           candidate.shortTermGuidance = `Historical short-term record for ${candidate.symbol} (${stHistory.length} evaluations: ${posCount} positive, ${negCount} negative). Latest (${latest.last_observed_date}): ${latest.text}`;
           console.log(`[Research] Candidate ${candidate.symbol} matched ${stHistory.length} symbol short-term records (+${posCount}/-${negCount})`);
         } else {
-          // Semantic fallback without symbol/company-name noise so setup pattern matching works
+          // Qualitative pattern context only — never assign another stock's outcome to this stock's win/loss counts.
           const turnoverCr = (candidate.turnover20dCr ?? candidate.averageTurnoverCr ?? (candidate.averageTurnover / 10_000_000)).toFixed(1);
           const peVal = candidate.nse?.pe?.value ?? candidate.nse?.adjustedPe;
           const stQuery = `NSE short-term price movement breakout close location turnover ${turnoverCr} Cr PE ${peVal ?? 'unknown'} profit accuracy`;
           const stVec = await emb.embedQuery(stQuery);
           const stMatch = await milvus.searchInsight(stVec, 1, 0.66, 'short_term');
           if (stMatch) {
-            const isNeg = stMatch.outcome === 'negative' || /Missed\b|failing the profit threshold/i.test(stMatch.text);
-            if ((stMatch.fortification_count ?? 1) >= 2) {
-              const capped = Math.min(2, stMatch.fortification_count);
-              if (isNeg) negCount += capped;
-              else posCount += capped;
-            }
-            candidate.shortTermGuidance = stMatch.text;
-            console.log(`[Research] Candidate ${candidate.symbol} matched pattern short-term fact (${stMatch.fortification_count}x, ${isNeg ? 'negative' : 'positive'}): "${stMatch.text.slice(0, 70)}..."`);
+            candidate.shortTermGuidance = `[General market pattern, not specific to ${candidate.symbol}]: ${stMatch.text}`;
+            console.log(`[Research] Candidate ${candidate.symbol} matched general short-term pattern (${stMatch.fortification_count}x, context-only): "${stMatch.text.slice(0, 70)}..."`);
           }
         }
 
-        // 2. Query Milvus specifically for monthly/long-term trend facts (profile-based query without stock name noise)
+        // 2. Query Milvus specifically for monthly/long-term trend facts (context only — never penalize a stock's own count).
         const mcap = candidate.nse?.marketCapCrore?.value;
         const mcapTier = mcap !== undefined && mcap !== null
           ? (mcap >= 10000 ? 'large cap institutional brand' : mcap >= 2000 ? 'midcap institutional growth' : 'smallcap microcap liquidity')
@@ -801,15 +815,8 @@ export function createResearcher(root: string, runId: string): Researcher {
         const mtMatch = await milvus.searchInsight(mtVec, 1, 0.65, 'monthly');
 
         if (mtMatch) {
-          const isNegMt = mtMatch.outcome === 'negative' ||
-            (/reversed|decayed|operator distribution|low liquidity|headwinds/i.test(mtMatch.text) && mtMatch.outcome !== 'positive');
-          if ((mtMatch.fortification_count ?? 1) >= 2) {
-            const capped = Math.min(2, mtMatch.fortification_count);
-            if (isNegMt) negCount += capped;
-            else posCount += capped;
-          }
-          candidate.monthlyGuidance = mtMatch.text;
-          console.log(`[Research] Candidate ${candidate.symbol} matched monthly fact (${mtMatch.fortification_count}x, ${isNegMt ? 'negative' : 'positive'}): "${mtMatch.text.slice(0, 70)}..."`);
+          candidate.monthlyGuidance = `[General 30-day pattern, not specific to ${candidate.symbol}]: ${mtMatch.text}`;
+          console.log(`[Research] Candidate ${candidate.symbol} matched general monthly pattern (${mtMatch.fortification_count}x, context-only): "${mtMatch.text.slice(0, 70)}..."`);
         }
 
         if (posCount > 0) candidate.insightFortified = posCount;

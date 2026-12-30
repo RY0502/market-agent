@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { BhavStore, MissingBhavcopy, UnavailableHistory, archiveUrl, computeInitialSetupScore, fallbackArchiveUrl, parseBhav, parseBhavDate, screen, shortlist, shouldSuppressRepeat } from '../src/bhav.js';
+import { BhavStore, MissingBhavcopy, UnavailableHistory, adjustSeriesToLatest, archiveUrl, computeInitialSetupScore, detectSplitFactor, fallbackArchiveUrl, parseBhav, parseBhavDate, screen, shortlist, shouldSuppressRepeat } from '../src/bhav.js';
 import { loadProductionScreeningConfig, loadScreeningConfig } from '../src/screening.js';
 import { addDays, dateValue, monthsBefore, todayIST } from '../src/dates.js';
 import { initializeStorage, prune } from '../src/storage.js';
@@ -659,4 +659,39 @@ test('BhavStore retries transient 403 and falls back to sec_bhavdata_full withou
     await assert.rejects(blockStore.load('2026-12-31'), /HTTP 403/);
     assert.deepEqual(blockStore.missingDates, []);
   } finally { await rm(root, { recursive: true }); }
+});
+
+test('detectSplitFactor and adjustSeriesToLatest handle splits/bonuses without flagging -20% lower-circuit crashes', () => {
+  // 5:1 split with unadjusted prevClose (like KAPSTON/SPAL): open/prevClose ~ 0.20, close/prevClose ~ 0.22
+  const kapSplit = detectSplitFactor({ close: 691.9 }, { open: 138.05, close: 152.15, prevClose: 691.9 });
+  assert.ok(kapSplit !== null && Math.abs(kapSplit - 138.05 / 691.9) < 0.001);
+
+  // 2:1 bonus with NSE-adjusted prevClose
+  const adjBonus = detectSplitFactor({ close: 1800 }, { open: 910, close: 920, prevClose: 900 });
+  assert.ok(adjBonus !== null && Math.abs(adjBonus - 0.5) < 0.001);
+
+  // Real -20% lower-circuit crash (like SUNSHINE): open ~ prevClose, must NOT be classified as a split
+  assert.equal(detectSplitFactor({ close: 579.4 }, { open: 579, close: 463.55, prevClose: 579.4 }), null);
+
+  const raw = [
+    { symbol: 'SPLITCO', isin: 'INE001S01001', name: 'Split Co', date: '2026-12-09', open: 990, close: 1000, high: 1010, low: 980, volume: 10_000, turnover: 10_000_000 },
+    { symbol: 'SPLITCO', isin: 'INE001S01001', name: 'Split Co', date: '2026-12-10', open: 200, prevClose: 1000, close: 210, high: 215, low: 198, volume: 60_000, turnover: 12_600_000 },
+  ];
+  const adjusted = adjustSeriesToLatest(raw);
+  assert.equal(adjusted[0]!.close, 200);
+  assert.equal(adjusted[0]!.volume, 50_000);
+  assert.equal(adjusted[1]!.close, 210);
+  assert.equal(adjusted[1]!.volume, 60_000);
+});
+
+test('computeInitialSetupScore gives moderate boost for 0.5-1.5% gap-up holding', () => {
+  const flatOpen = computeInitialSetupScore({
+    closeChange1dPercent: 4.5, closeLocInRange: 0.70, tightRange10dPercent: 14,
+    prior5dReturnPercent: 3.0, volumeRatio20d: 1.8, turnover20dCr: 12, gapTodayPercent: 0.1, upperWickPercent: 0.8,
+  });
+  const mildGap = computeInitialSetupScore({
+    closeChange1dPercent: 4.5, closeLocInRange: 0.70, tightRange10dPercent: 14,
+    prior5dReturnPercent: 3.0, volumeRatio20d: 1.8, turnover20dCr: 12, gapTodayPercent: 0.9, upperWickPercent: 0.8,
+  });
+  assert.equal(mildGap - flatOpen, 6);
 });

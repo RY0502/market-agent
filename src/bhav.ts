@@ -15,6 +15,7 @@ export interface Equity {
   name: string;
   date: string;
   open?: number;
+  prevClose?: number;
   close: number;
   high: number;
   low: number;
@@ -174,9 +175,13 @@ export function parseBhav(csv: string, date: string, isinMap?: Map<string, strin
     const openKey = modern ? 'OpnPric' : secFull ? 'OPEN_PRICE' : 'OPEN';
     const rawOpen = row[openKey]?.trim();
     const parsedOpen = rawOpen ? Number(rawOpen) : NaN;
+    const prevCloseKey = modern ? 'PrvsClsgPric' : secFull ? 'PREV_CLOSE' : 'PREVCLOSE';
+    const rawPrevClose = row[prevCloseKey]?.trim();
+    const parsedPrevClose = rawPrevClose ? Number(rawPrevClose) : NaN;
     const equity: Equity = {
       symbol, isin, name: row.FinInstrmNm || symbol, date,
       ...(Number.isFinite(parsedOpen) && parsedOpen > 0 ? { open: parsedOpen } : {}),
+      ...(Number.isFinite(parsedPrevClose) && parsedPrevClose > 0 ? { prevClose: parsedPrevClose } : {}),
       close: number(row, modern ? 'ClsPric' : secFull ? 'CLOSE_PRICE' : 'CLOSE'),
       high: number(row, modern ? 'HghPric' : secFull ? 'HIGH_PRICE' : 'HIGH'),
       low: number(row, modern ? 'LwPric' : secFull ? 'LOW_PRICE' : 'LOW'),
@@ -406,6 +411,56 @@ function roundTwo(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+/**
+ * Detect corporate-action split/bonus ratio `r` such that post-event price ≈ prev.close * r.
+ * Uses NSE-adjusted prevClose when available, or simultaneous open+close overnight gaps
+ * (<= 0.62 open and <= 0.68 close) so single-day -20% crashes are never misclassified as splits.
+ */
+export function detectSplitFactor(
+  prev: Pick<Equity, 'close'>,
+  cur: Pick<Equity, 'open' | 'close' | 'prevClose'>,
+): number | null {
+  if (!(prev.close > 0)) return null;
+  if (cur.prevClose !== undefined && Number.isFinite(cur.prevClose) && cur.prevClose > 0) {
+    const r = cur.prevClose / prev.close;
+    if (r <= 0.72 || r >= 1.38) return r;
+  }
+  const refOpen = cur.open !== undefined && cur.open > 0 ? cur.open : cur.close;
+  const rOpen = refOpen / prev.close;
+  const rClose = cur.close / prev.close;
+  if (rOpen <= 0.62 && rClose <= 0.68) return rOpen;
+  return null;
+}
+
+/**
+ * Scale historical observations onto the latest bar's share basis so splits/bonuses do not
+ * distort volatility, 5d/10d/20d returns, volume ratios, or tight-base ranges.
+ * The latest bar itself remains unadjusted at today's actual traded price.
+ */
+export function adjustSeriesToLatest(rows: Equity[]): Equity[] {
+  const sorted = [...rows].sort((a, b) => a.date.localeCompare(b.date));
+  if (sorted.length < 2) return sorted;
+  const factors = new Array<number>(sorted.length).fill(1);
+  // Walk backwards: multiply older bars by the split ratio `r` observed when crossing into newer bars.
+  for (let i = sorted.length - 1; i >= 1; i--) {
+    const r = detectSplitFactor(sorted[i - 1]!, sorted[i]!);
+    factors[i - 1] = r !== null ? factors[i]! * r : factors[i]!;
+  }
+  return sorted.map((row, idx) => {
+    const f = factors[idx]!;
+    if (f === 1) return row;
+    return {
+      ...row,
+      ...(row.open !== undefined ? { open: row.open * f } : {}),
+      ...(row.prevClose !== undefined ? { prevClose: row.prevClose * f } : {}),
+      close: row.close * f,
+      high: row.high * f,
+      low: row.low * f,
+      volume: row.volume / f,
+    };
+  });
+}
+
 export function computeInitialSetupScore(metrics: {
   closeChange1dPercent: number;
   closeLocInRange: number;
@@ -440,7 +495,10 @@ export function computeInitialSetupScore(metrics: {
   else if (metrics.volumeRatio20d > 0 && metrics.volumeRatio20d < 1.5) score -= 12;
   else if (metrics.volumeRatio20d > 10) score -= 18;
 
-  if (metrics.gapTodayPercent !== undefined && metrics.gapTodayPercent >= 1.5) score += 12;
+  if (metrics.gapTodayPercent !== undefined) {
+    if (metrics.gapTodayPercent >= 1.5) score += 12;
+    else if (metrics.gapTodayPercent >= 0.5) score += 6;
+  }
 
   if (metrics.upperWickPercent !== undefined) {
     if (metrics.upperWickPercent < 0.5) score += 8;
@@ -496,7 +554,8 @@ export function screen(
     const base = first.get(current.isin);
     if (!base || base.high <= 0 || base.low <= 0) continue;
     const samples = series.get(current.isin)!.sort((a, b) => a.date.localeCompare(b.date));
-    const contextSamples = (contextSeries.get(current.isin) ?? samples).slice().sort((a, b) => a.date.localeCompare(b.date));
+    const rawContextSamples = (contextSeries.get(current.isin) ?? samples).slice().sort((a, b) => a.date.localeCompare(b.date));
+    const contextSamples = adjustSeriesToLatest(rawContextSamples);
     const contextPrior = contextSamples.slice(0, -1);
     if (contextPrior.length === 0) continue;
     const averageVolume = contextPrior.reduce((sum, row) => sum + row.volume, 0) / contextPrior.length;

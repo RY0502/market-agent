@@ -531,3 +531,82 @@ test('evaluatePreviousRun prefers 7-day window, rejects faded intraday spikes cl
   }
 });
 
+test('evaluatePreviousRun uses split-adjusted path evaluation and never cross-merges short_term insights across stocks', async () => {
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  const { evaluateForwardPath } = await import('../src/prediction-accuracy.js');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pred-path-'));
+  try {
+    await mkdir(path.join(root, 'bhav'), { recursive: true });
+    // Day 3 (2026-11-14): MIDHIT closes at 106 (+6%), SPLITCO undergoes 5:1 split (1000 -> 204, open 200)
+    await writeFile(
+      path.join(root, 'bhav', '2026-11-14.csv'),
+      'TradDt,FinInstrmTp,ISIN,TckrSymb,SctySrs,FinInstrmNm,OpnPric,PrvsClsgPric,ClsPric,HghPric,LwPric,TtlTradgVol,TtlTrfVal\n' +
+      '2026-11-14,STK,INE001M01001,MIDHIT,EQ,Mid Hit Ltd,101,100,106,107,100,100000,10500000\n' +
+      '2026-11-14,STK,INE002S01001,SPLITCO,EQ,Split Co Ltd,200,1000,204,208,198,500000,102000000\n',
+    );
+
+    const directSplit = evaluateForwardPath(1000, [
+      { symbol: 'SPLITCO', isin: 'INE002S01001', name: 'Split Co Ltd', date: '2026-11-14', open: 200, prevClose: 1000, close: 204, high: 208, low: 198, volume: 500000, turnover: 102_000_000 },
+      { symbol: 'SPLITCO', isin: 'INE002S01001', name: 'Split Co Ltd', date: '2026-11-18', open: 210, prevClose: 204, close: 214, high: 216, low: 208, volume: 400000, turnover: 85_000_000 },
+    ]);
+    assert.equal(directSplit.hadSplit, true);
+    assert.ok(directSplit.endCloseGainPct > 6 && directSplit.endCloseGainPct < 8, `Expected ~+7% split-adjusted gain, got ${directSplit.endCloseGainPct}`);
+
+    const weekAgoTs = '2026-11-11T12:00:00.000Z';
+    const currentRunDate = '2026-11-18';
+    const rows = [
+      { name: 'Mid Hit Ltd', price: 100, profit_probability: 'medium', report_url: 'https://reports.example.com/gainers/MIDHIT.html', updated_at: weekAgoTs },
+      { name: 'Split Co Ltd', price: 1000, profit_probability: 'medium', report_url: 'https://reports.example.com/gainers/SPLITCO.html', updated_at: weekAgoTs },
+    ];
+    // On day 7 (2026-11-18): MIDHIT pulled back to 101 (+1%) after closing 106 (+6%) mid-week!
+    // SPLITCO trades at 214 post-split (+7% split-adjusted!)
+    const currentEquities: Equity[] = [
+      { symbol: 'MIDHIT', isin: 'INE001M01001', name: 'Mid Hit Ltd', date: currentRunDate, open: 102, prevClose: 104, close: 101, high: 102.5, low: 100, volume: 100000, turnover: 10_100_000 },
+      { symbol: 'SPLITCO', isin: 'INE002S01001', name: 'Split Co Ltd', date: currentRunDate, open: 210, prevClose: 204, close: 214, high: 216, low: 208, volume: 400000, turnover: 85_000_000 },
+    ];
+
+    let fortifyCalls = 0;
+    const inserted: any[] = [];
+    const mockMilvus: any = {
+      searchInsight: async () => ({ id: 99, text: 'Other stock', category: 'Short-Term Price Movement Fact', fortification_count: 3, last_observed_date: '2026-11-17', example_stocks: 'UNRELATED', score: 0.99 }),
+      searchBySymbol: async () => [],
+      fortifyInsight: async () => { fortifyCalls++; },
+      insertInsight: async (_v: number[], text: string, _c: string, date: string, symbol: string, term?: string, outcome?: string) => {
+        inserted.push({ symbol, date, term, outcome, text });
+      },
+    };
+    const mockFetch: typeof fetch = async input => {
+      const url = new URL(String(input));
+      if (url.searchParams.get('select') === 'updated_at') return Response.json([{ updated_at: weekAgoTs }]);
+      if (url.pathname.includes('top_gainers')) return Response.json(rows);
+      return Response.json([]);
+    };
+
+    const summary = await evaluatePreviousRun({
+      supabaseUrl: 'https://example.supabase.co',
+      supabaseKey: 'test-key',
+      bhavStore: new BhavStore(root),
+      dataDir: root,
+      currentDate: currentRunDate,
+      currentEquities,
+      currentRunStartedAt: '2026-11-18T14:00:00.000Z',
+      thresholdPct: 5.0,
+      milvusService: mockMilvus,
+      embeddings: { embedQuery: async () => Array(768).fill(0.1) } as any,
+      exaSearch: async () => [],
+      textLlm: async () => '{}',
+      request: mockFetch,
+      enablePositionalEvaluation: false,
+    });
+
+    assert.equal(summary.evaluatedCount, 2);
+    assert.equal(summary.correctCount, 2, 'Both mid-week +6% close and split-adjusted +7% stock must pass');
+    assert.equal(fortifyCalls, 0, 'Short-term empirical facts must never call fortifyInsight across unrelated stocks');
+    assert.equal(inserted.length, 2);
+    assert.match(inserted.find(i => i.symbol === 'SPLITCO')!.text, /split-adjusted/i);
+    assert.ok(inserted.every(i => i.outcome === 'positive' && i.term === 'short_term'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
