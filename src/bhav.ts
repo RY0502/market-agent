@@ -192,12 +192,32 @@ export function parseBhav(csv: string, date: string, isinMap?: Map<string, strin
   return result;
 }
 
+const NSE_BROWSER_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Accept-Language': 'en-US,en;q=0.9',
+  Referer: 'https://www.nseindia.com/',
+};
+
+function isRetryableNseStatus(status: number): boolean {
+  return status === 403 || status === 429 || status >= 500;
+}
+
 export class BhavStore {
   downloads = 0;
   missingDates: string[] = [];
   isinMap = new Map<string, string>();
 
-  constructor(public readonly root: string, private request: typeof fetch = fetch) {}
+  constructor(
+    public readonly root: string,
+    private request: typeof fetch = fetch,
+    private retryDelayMs = 1_500,
+  ) {}
+
+  private async sleepRetry(): Promise<void> {
+    if (this.retryDelayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, this.retryDelayMs));
+    }
+  }
 
   async load(date: string): Promise<Equity[]> {
     const file = path.join(this.root, 'bhav', `${date}.csv`);
@@ -207,18 +227,29 @@ export class BhavStore {
     const fallbackCached = await readOptional(path.join(this.root, 'bhav', `sec_bhavdata_full_${stamp}.csv`));
     if (fallbackCached) return parseBhav(fallbackCached.toString('utf8'), date, this.isinMap);
     if (this.downloads >= 31) throw new Error('31 bhavcopy download limit reached');
-    const response = await this.request(archiveUrl(date), {
-      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/zip', Referer: 'https://www.nseindia.com/' },
+    let response = await this.request(archiveUrl(date), {
+      headers: { ...NSE_BROWSER_HEADERS, Accept: 'application/zip,*/*' },
       signal: AbortSignal.timeout(45_000),
     });
-    if (response.status === 404) {
+    if (isRetryableNseStatus(response.status)) {
+      await this.sleepRetry();
+      response = await this.request(archiveUrl(date), {
+        headers: { ...NSE_BROWSER_HEADERS, Accept: 'application/zip,*/*' },
+        signal: AbortSignal.timeout(45_000),
+      });
+    }
+    if (response.status === 404 || isRetryableNseStatus(response.status)) {
+      const primaryStatus = response.status;
       const fallbackResponse = await this.request(fallbackArchiveUrl(date), {
-        headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'text/csv,application/zip,*/*', Referer: 'https://www.nseindia.com/' },
+        headers: { ...NSE_BROWSER_HEADERS, Accept: 'text/csv,application/zip,*/*' },
         signal: AbortSignal.timeout(45_000),
       });
       if (fallbackResponse.status === 404) {
-        if (!this.missingDates.includes(date)) this.missingDates.push(date);
-        throw new MissingBhavcopy(`No NSE bhavcopy for ${date}`);
+        if (primaryStatus === 404) {
+          if (!this.missingDates.includes(date)) this.missingDates.push(date);
+          throw new MissingBhavcopy(`No NSE bhavcopy for ${date}`);
+        }
+        throw new Error(`NSE download failed for ${date}: HTTP ${primaryStatus}`);
       }
       if (!fallbackResponse.ok) throw new Error(`NSE download failed for ${date}: HTTP ${fallbackResponse.status}`);
       this.downloads++;
@@ -235,8 +266,11 @@ export class BhavStore {
       }
       if (csv.trim().startsWith('<') || csv.trim().startsWith('<!DOCTYPE')) {
         this.downloads--;
-        if (!this.missingDates.includes(date)) this.missingDates.push(date);
-        throw new MissingBhavcopy(`No NSE bhavcopy for ${date}`);
+        if (primaryStatus === 404) {
+          if (!this.missingDates.includes(date)) this.missingDates.push(date);
+          throw new MissingBhavcopy(`No NSE bhavcopy for ${date}`);
+        }
+        throw new Error(`NSE download failed for ${date}: HTTP ${primaryStatus}`);
       }
       try {
         const rows = parseBhav(csv, date, this.isinMap);
@@ -245,8 +279,11 @@ export class BhavStore {
       } catch (err) {
         if (err instanceof Error && (err.message.includes('Bhavcopy date mismatch') || err.message.includes('No EQ equities'))) {
           this.downloads--;
-          if (!this.missingDates.includes(date)) this.missingDates.push(date);
-          throw new MissingBhavcopy(`No NSE bhavcopy for ${date}`);
+          if (primaryStatus === 404) {
+            if (!this.missingDates.includes(date)) this.missingDates.push(date);
+            throw new MissingBhavcopy(`No NSE bhavcopy for ${date}`);
+          }
+          throw new Error(`NSE download failed for ${date}: HTTP ${primaryStatus}`);
         }
         throw err;
       }

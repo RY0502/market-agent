@@ -418,14 +418,14 @@ test('BhavStore fallback behavior: prefers primary daily bhavcopy, falls back on
     assert.ok(requestedUrls[1]!.includes('sec_bhavdata_full_12112026.csv'));
     assert.deepEqual(missingStore.missingDates, ['2026-11-12']);
 
-    // Case 4: Primary returns 403 / 503 -> fails immediately without requesting fallback
+    // Case 4: Primary returns non-retryable 401 -> fails immediately without requesting fallback
     requestedUrls.length = 0;
     const errorStore = new BhavStore(root, async input => {
       requestedUrls.push(String(input));
-      return new Response('', { status: 403 });
-    });
-    await assert.rejects(errorStore.load('2026-11-13'), /HTTP 403/);
-    assert.equal(requestedUrls.length, 1, 'Does not fallback on non-404 primary error');
+      return new Response('', { status: 401 });
+    }, 0);
+    await assert.rejects(errorStore.load('2026-11-13'), /HTTP 401/);
+    assert.equal(requestedUrls.length, 1, 'Does not fallback on non-retryable primary error');
 
     // Case 5: Cached fallback file in root/bhav/sec_bhavdata_full_14112026.csv loads without download
     await writeFile(path.join(root, 'bhav', 'sec_bhavdata_full_14112026.csv'), secFullCsv('2026-11-14'));
@@ -621,4 +621,42 @@ test('parseBhav captures optional open price from modern CSV without breaking fi
   const modernWithOpen = 'TradDt,FinInstrmTp,ISIN,TckrSymb,SctySrs,FinInstrmNm,OpnPric,ClsPric,HghPric,LwPric,TtlTradgVol,TtlTrfVal\n2026-12-28,STK,INE001A01001,GAPUP,EQ,Gap Up Ltd,510,530,532,508,100000,52000000';
   const parsed = parseBhav(modernWithOpen, '2026-12-28');
   assert.equal(parsed[0]!.open, 510);
+});
+
+test('BhavStore retries transient 403 and falls back to sec_bhavdata_full without masking 403 as holiday', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'nse-403-'));
+  try {
+    await initializeStorage(root);
+    // Case 1: primary returns 403 once, succeeds on retry
+    let retryCalls = 0;
+    const retryStore = new BhavStore(root, async () => {
+      retryCalls++;
+      return retryCalls === 1 ? new Response('', { status: 403 }) : zipResponse(csv('2026-12-29'));
+    }, 0);
+    const retryRows = await retryStore.load('2026-12-29');
+    assert.equal(retryRows.length, 1);
+    assert.equal(retryCalls, 2);
+
+    // Case 2: primary returns 403 twice, fallback sec_bhavdata_full returns 200
+    const urls: string[] = [];
+    const fbStore = new BhavStore(root, async input => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes('BhavCopy_NSE_CM')) return new Response('', { status: 403 });
+      return new Response(secFullCsv('2026-12-30'), { status: 200 });
+    }, 0);
+    const fbRows = await fbStore.load('2026-12-30');
+    assert.equal(fbRows.length, 1);
+    assert.equal(urls.length, 3);
+    assert.ok(urls[2]!.includes('sec_bhavdata_full_30122026.csv'));
+
+    // Case 3: primary returns 403 twice, fallback returns 404 -> must throw HTTP 403 (not MissingBhavcopy)
+    const blockStore = new BhavStore(root, async input => {
+      return String(input).includes('BhavCopy_NSE_CM')
+        ? new Response('', { status: 403 })
+        : new Response('', { status: 404 });
+    }, 0);
+    await assert.rejects(blockStore.load('2026-12-31'), /HTTP 403/);
+    assert.deepEqual(blockStore.missingDates, []);
+  } finally { await rm(root, { recursive: true }); }
 });
