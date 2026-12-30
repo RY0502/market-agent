@@ -1017,6 +1017,7 @@ Never remove or rerank shortlisted stocks. Only the application may publish to S
       candidate.upperWickPercent !== undefined ? `Upper Wick from High: ${candidate.upperWickPercent.toFixed(2)}%` : '',
       candidate.deliveryPercent !== undefined ? `Delivery % (sec_bhavdata_full): ${candidate.deliveryPercent.toFixed(1)}%` : '',
       candidate.signalLow !== undefined ? `Signal-Day Low (3-day invalidation level): INR ${candidate.signalLow.toFixed(2)}` : '',
+      candidate.sectorGuidance ? `Market Sector Focus: ${candidate.sectorGuidance}` : '',
       candidate.marketBreadthPercent !== undefined ? `Market Breadth (10d +ve): ${candidate.marketBreadthPercent.toFixed(1)}%` : '',
       candidate.setupScore !== undefined ? `Setup Score: ${candidate.setupScore}/100` : '',
       candidate.recentRepeatCount ? `Recent 7-Run Repeat Appearances: ${candidate.recentRepeatCount}` : '',
@@ -1024,7 +1025,8 @@ Never remove or rerank shortlisted stocks. Only the application may publish to S
     const tierCalibrationGuide = `TIER CALIBRATION RULES (avoid lumping everything into medium):
 - Rate HIGH only when: (a) concrete catalyst (order win/earnings beat/capacity expansion) OR strong brand/institutional compounder (Mcap >= INR 2500 Cr or turnover >= INR 25 Cr), (b) clean close strength & tight base (closeLoc >= 65%, not already extended prior 5d < 5%, volRatio <= 8x), AND (c) no block-deal exit overhang, ASM/GSM surveillance flag, QIP dilution overhang, or YoY profit contraction.
 - Rate LOW when: uncorroborated speculative move, already extended prior 5d >= 6%, microcap/thin turnover (< INR 10 Cr) with mania volume (> 10x), repeat chase, recent promoter/PE block-deal supply overhang, or YoY earnings contraction masked by a 1-day bounce.
-- Rate MEDIUM when mixed (strong brand/sector leader slightly extended short-term, or solid institutional base with moderate catalyst proof).`;
+- Rate MEDIUM when mixed (strong brand/sector leader slightly extended short-term, or solid institutional base with moderate catalyst proof).
+- Use Market Sector Focus (when supplied) as a high-level tailwind/headwind check: note if this stock belongs to a leading in-focus sector (positive tailwind) or a lagging sector (headwind).`;
     await runner.run(prior ? `Final assessment for ${candidate.symbol}, ISIN ${candidate.isin}; research run ${runId}.
 Candidate: ${JSON.stringify(candidate)}
 Quant & Setup Summary: ${quantSummary}

@@ -12,6 +12,7 @@ import type { Reporter, ReportReference } from './reports.js';
 import type { ResearchResult } from './research.js';
 import { NseFundamentalsStore } from './nse-fundamentals.js';
 import { researchQuality } from './research-quality.js';
+import { loadSectorGuidance } from './sector-momentum.js';
 
 export interface Job {
   id: string;
@@ -214,6 +215,25 @@ export class Jobs {
         }
       }
       const candidates = screen(history, job.settings);
+      // Load high-level NSE sectoral momentum banner (2 tiny cached CSVs, zero per-stock calls, non-fatal).
+      const sectorBaselineDate = history.contextDates && history.contextDates.length >= 2
+        ? history.contextDates[Math.max(0, history.contextDates.length - 21)]
+        : history.baseline < job.date ? history.baseline : undefined;
+      const sectorGuidance = await loadSectorGuidance(this.deps.root, job.date, sectorBaselineDate, this.deps.request);
+      if (sectorGuidance) {
+        for (const candidate of candidates) {
+          candidate.sectorGuidance = sectorGuidance.summaryLine;
+        }
+        console.info(JSON.stringify({
+          event: 'sector_guidance_loaded',
+          runId: job.id,
+          asOfDate: sectorGuidance.asOfDate,
+          baselineDate: sectorGuidance.baselineDate,
+          niftyPct: sectorGuidance.niftyLookbackPct,
+          hot: sectorGuidance.hotSectors.map(s => `${s.label}:${s.changeLookbackPct}%`),
+          weak: sectorGuidance.weakSectors.map(s => `${s.label}:${s.changeLookbackPct}%`),
+        }));
+      }
       job.screened = candidates;
       job.stockOutcomes = [];
       job.downloads = store.downloads;

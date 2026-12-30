@@ -56,6 +56,7 @@ export interface Candidate {
   upperWickPercent?: number;
   deliveryPercent?: number;
   signalLow?: number;
+  sectorGuidance?: string;
   marketBreadthPercent?: number;
   setupScore?: number;
   recentRepeatCount?: number;
