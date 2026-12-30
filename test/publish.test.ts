@@ -138,6 +138,31 @@ test('publication payload contains only display columns, never reasons or metada
 
   const loserStock = { ...stock(), candidate: { ...stock().candidate, group: 'losers' as const } };
   assert.equal(publicationRow(loserStock, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+
+  // Delivery % anti-trap guards: low-delivery churn blocked on medium, and DELIV<25 & PE<30 blocked even on high
+  const medLowDeliv = {
+    ...stock(),
+    research: research('EXAMPLE', { profitProbability: 'medium', pe: { value: 55, source: { url: 'https://example.org', excerpt: 'PE 55' } } }),
+    riskScore: 30,
+    candidate: { ...stock().candidate, averageTurnover: 200_000_000, closeLocInRange: 0.8, prior5dReturnPercent: 1, tightRange10dPercent: 10, deliveryPercent: 19 },
+  };
+  assert.equal(publicationRow(medLowDeliv, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+
+  const highAntiDna = {
+    ...stock(),
+    research: research('EXAMPLE', { profitProbability: 'high', pe: { value: 22, source: { url: 'https://example.org', excerpt: 'PE 22' } } }),
+    riskScore: 20,
+    candidate: { ...stock().candidate, deliveryPercent: 19 },
+  };
+  assert.equal(publicationRow(highAntiDna, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
+
+  const highStrongDeliv = {
+    ...stock(),
+    research: research('EXAMPLE', { profitProbability: 'high', pe: { value: 55, source: { url: 'https://example.org', excerpt: 'PE 55' } } }),
+    riskScore: 20,
+    candidate: { ...stock().candidate, deliveryPercent: 48 },
+  };
+  assert.equal(publicationRow(highStrongDeliv, '2026-10-27T12:00:00Z').short_term_gain_potential, true);
 });
 
 test('fetchRecentTopGainers queries report_url and extracts repeat counts over prior 7 runs', async () => {

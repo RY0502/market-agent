@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { BhavStore, MissingBhavcopy, UnavailableHistory, adjustSeriesToLatest, archiveUrl, computeInitialSetupScore, detectSplitFactor, fallbackArchiveUrl, parseBhav, parseBhavDate, screen, shortlist, shouldSuppressRepeat } from '../src/bhav.js';
+import { BhavStore, MissingBhavcopy, UnavailableHistory, adjustSeriesToLatest, archiveUrl, computeInitialSetupScore, detectSplitFactor, fallbackArchiveUrl, parseBhav, parseBhavDate, parseDeliveryPercents, screen, shortlist, shouldSuppressRepeat } from '../src/bhav.js';
 import { loadProductionScreeningConfig, loadScreeningConfig } from '../src/screening.js';
 import { addDays, dateValue, monthsBefore, todayIST } from '../src/dates.js';
 import { initializeStorage, prune } from '../src/storage.js';
@@ -694,4 +694,44 @@ test('computeInitialSetupScore gives moderate boost for 0.5-1.5% gap-up holding'
     prior5dReturnPercent: 3.0, volumeRatio20d: 1.8, turnover20dCr: 12, gapTodayPercent: 0.9, upperWickPercent: 0.8,
   });
   assert.equal(mildGap - flatOpen, 6);
+});
+
+test('parseDeliveryPercents, loadDeliveryMap, and delivery scoring handle caching and missing files gracefully', async () => {
+  const sampleSec = 'SYMBOL,SERIES,DATE1,PREV_CLOSE,OPEN_PRICE,HIGH_PRICE,LOW_PRICE,LAST_PRICE,CLOSE_PRICE,AVG_PRICE,TTL_TRD_QNTY,TURNOVER_LACS,NO_OF_TRADES,DELIV_QTY,DELIV_PER\n' +
+    'SAILIFE,EQ,29-Dec-2026,1980,1990,2050,1985,2040,2042,2018,500000,10090,20000,240000,48.00\n' +
+    'CHURN,EQ,29-Dec-2026,500,502,520,498,510,512,509,1000000,5090,40000,180000,18.00\n' +
+    'BOND,N1,29-Dec-2026,1000,1000,1001,999,1000,1000,1000,100,1,2,100,100.00\n' +
+    'NODELIV,EQ,29-Dec-2026,600,600,605,595,602,602,601,1000,6,10,-,NA\n';
+  const parsed = parseDeliveryPercents(sampleSec, '2026-12-29');
+  assert.equal(parsed.get('SAILIFE'), 48);
+  assert.equal(parsed.get('CHURN'), 18);
+  assert.equal(parsed.has('BOND'), false);
+  assert.equal(parsed.has('NODELIV'), false);
+  assert.equal(parseDeliveryPercents(sampleSec, '2026-12-30').size, 0, 'Date mismatch returns empty map');
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'nse-deliv-'));
+  try {
+    await initializeStorage(root);
+    let calls = 0;
+    const store = new BhavStore(root, async () => {
+      calls++;
+      return new Response(sampleSec, { status: 200 });
+    }, 0);
+    const first = await store.loadDeliveryMap('2026-12-29');
+    const second = await store.loadDeliveryMap('2026-12-29');
+    assert.equal(first.get('SAILIFE'), 48);
+    assert.equal(second.get('CHURN'), 18);
+    assert.equal(calls, 1, 'Second load must reuse cached sec_bhavdata_full CSV');
+
+    const failStore = new BhavStore(root, async () => new Response('', { status: 404 }), 0);
+    assert.equal((await failStore.loadDeliveryMap('2026-12-28')).size, 0, 'Missing file must not throw');
+  } finally { await rm(root, { recursive: true }); }
+
+  const base = {
+    closeChange1dPercent: 4.5, closeLocInRange: 0.70, tightRange10dPercent: 14,
+    prior5dReturnPercent: 3.0, volumeRatio20d: 1.8, turnover20dCr: 12, gapTodayPercent: 0.1, upperWickPercent: 0.8,
+  };
+  assert.equal(computeInitialSetupScore({ ...base, deliveryPercent: 48 }) - computeInitialSetupScore(base), 14);
+  assert.equal(computeInitialSetupScore({ ...base, deliveryPercent: 38 }) - computeInitialSetupScore(base), 6);
+  assert.equal(computeInitialSetupScore({ ...base, deliveryPercent: 18 }) - computeInitialSetupScore(base), -18);
 });

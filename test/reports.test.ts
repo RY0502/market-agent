@@ -246,3 +246,15 @@ test('1-month chart (22 trading sessions) renders sparse labels, area fill, scro
   const xLabels = [...html.matchAll(/y="232"/g)];
   assert.ok(xLabels.length >= 4 && xLabels.length <= 9, `Expected 4-9 sparse labels, got ${xLabels.length}`);
 });
+
+test('reports render Delivery % and 3-day invalidation (signal-day low) cards when present', () => {
+  const item = stock();
+  item.candidate.deliveryPercent = 47.5;
+  item.candidate.signalLow = 486.25;
+  const html = render(item);
+  assert.match(html, /Delivery %/);
+  assert.match(html, /47\.5%/);
+  assert.match(html, /Strong accumulation \(real buying\)/);
+  assert.match(html, /3-day invalidation/);
+  assert.match(html, /486\.25/);
+});

@@ -1015,6 +1015,8 @@ Never remove or rerank shortlisted stocks. Only the application may publish to S
       candidate.volumeRatio20d !== undefined ? `Vol Ratio vs 20d Avg: ${candidate.volumeRatio20d.toFixed(2)}x` : `Vol Ratio: ${candidate.volumeRatio.toFixed(2)}x`,
       candidate.gapTodayPercent !== undefined ? `Signal-Day Open Gap: ${candidate.gapTodayPercent >= 0 ? '+' : ''}${candidate.gapTodayPercent.toFixed(2)}%` : '',
       candidate.upperWickPercent !== undefined ? `Upper Wick from High: ${candidate.upperWickPercent.toFixed(2)}%` : '',
+      candidate.deliveryPercent !== undefined ? `Delivery % (sec_bhavdata_full): ${candidate.deliveryPercent.toFixed(1)}%` : '',
+      candidate.signalLow !== undefined ? `Signal-Day Low (3-day invalidation level): INR ${candidate.signalLow.toFixed(2)}` : '',
       candidate.marketBreadthPercent !== undefined ? `Market Breadth (10d +ve): ${candidate.marketBreadthPercent.toFixed(1)}%` : '',
       candidate.setupScore !== undefined ? `Setup Score: ${candidate.setupScore}/100` : '',
       candidate.recentRepeatCount ? `Recent 7-Run Repeat Appearances: ${candidate.recentRepeatCount}` : '',
@@ -1126,6 +1128,15 @@ export function computeSafetyRankScore(stock: RankedStock): number {
   const turnoverCr = candidate.turnover20dCr ?? candidate.averageTurnoverCr ?? (candidate.averageTurnover / 10_000_000);
   const turnoverBonus = Math.min(60, turnoverCr * 1.5);
 
+  // 5b. Institutional Delivery % (NSE sec_bhavdata_full)
+  let deliveryBonus = 0;
+  if (candidate.deliveryPercent !== undefined) {
+    if (candidate.deliveryPercent >= 45) deliveryBonus = 25;
+    else if (candidate.deliveryPercent >= 35) deliveryBonus = 10;
+    else if (candidate.deliveryPercent < 25) deliveryBonus = -30;
+    else if (candidate.deliveryPercent < 30) deliveryBonus = -10;
+  }
+
   // 6. Empirically proven trap penalties (backtested across 163 alerts & 33 NSE days):
   // Note: High-PE (50-80+) compounders led 1-month wins and are NOT penalized; low-turnover PE < 25 traps ARE.
   let trapPenalty = 0;
@@ -1145,7 +1156,7 @@ export function computeSafetyRankScore(stock: RankedStock): number {
     trapPenalty += 10;
   }
 
-  return probabilityScore + setupBonus + insightScore + safetyScore + turnoverBonus - trapPenalty;
+  return probabilityScore + setupBonus + insightScore + safetyScore + turnoverBonus + deliveryBonus - trapPenalty;
 }
 
 /**

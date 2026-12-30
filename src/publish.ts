@@ -20,12 +20,16 @@ export function hasShortTermGainPotential(stock: RankedStock): boolean {
   const peValue = assessment.pe?.value ?? candidate.nse?.pe?.value ?? candidate.nse?.adjustedPe ?? null;
   const turnoverCr = candidate.turnover20dCr ?? candidate.averageTurnoverCr ?? (candidate.averageTurnover / 10_000_000);
 
-  // Hard anti-trap guards: block exhausted runners, climax volume spikes, repeat chases, faded closes, extreme low-P/E cyclicals, and negative Milvus track records
+  // Hard anti-trap guards: block exhausted runners, climax volume spikes, repeat chases, faded closes, extreme low-P/E cyclicals, low-delivery churn, and negative Milvus track records
   if ((candidate.prior5dReturnPercent ?? 0) >= 6) return false;
   if ((candidate.volumeRatio20d ?? candidate.volumeRatio ?? 0) > 10) return false;
   if (shouldSuppressRepeat(candidate, peValue)) return false;
   if (candidate.closeLocInRange !== undefined && candidate.closeLocInRange < 0.55) return false;
   if (peValue !== null && peValue > 0 && peValue < 15) return false;
+  if (candidate.deliveryPercent !== undefined && candidate.deliveryPercent < 25) {
+    if (peValue !== null && peValue > 0 && peValue < 30) return false;
+    if (prob !== 'high') return false;
+  }
   if ((candidate.negativeInsightFortified ?? 0) > (candidate.insightFortified ?? 0) && prob !== 'high') return false;
 
   // 1. High conviction: strong catalyst/brand leader with controlled risk (no P/E > 70 compounder ban)

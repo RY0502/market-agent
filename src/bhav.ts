@@ -21,6 +21,7 @@ export interface Equity {
   low: number;
   volume: number;
   turnover: number;
+  deliveryPercent?: number;
 }
 
 export interface Candidate {
@@ -53,6 +54,8 @@ export interface Candidate {
   turnover20dCr?: number;
   gapTodayPercent?: number;
   upperWickPercent?: number;
+  deliveryPercent?: number;
+  signalLow?: number;
   marketBreadthPercent?: number;
   setupScore?: number;
   recentRepeatCount?: number;
@@ -178,10 +181,13 @@ export function parseBhav(csv: string, date: string, isinMap?: Map<string, strin
     const prevCloseKey = modern ? 'PrvsClsgPric' : secFull ? 'PREV_CLOSE' : 'PREVCLOSE';
     const rawPrevClose = row[prevCloseKey]?.trim();
     const parsedPrevClose = rawPrevClose ? Number(rawPrevClose) : NaN;
+    const rawDeliv = secFull ? row.DELIV_PER?.trim() : undefined;
+    const parsedDeliv = rawDeliv && !/^(?:|-|--|NA|N\/A)$/i.test(rawDeliv) ? Number(rawDeliv) : NaN;
     const equity: Equity = {
       symbol, isin, name: row.FinInstrmNm || symbol, date,
       ...(Number.isFinite(parsedOpen) && parsedOpen > 0 ? { open: parsedOpen } : {}),
       ...(Number.isFinite(parsedPrevClose) && parsedPrevClose > 0 ? { prevClose: parsedPrevClose } : {}),
+      ...(Number.isFinite(parsedDeliv) && parsedDeliv >= 0 && parsedDeliv <= 100 ? { deliveryPercent: parsedDeliv } : {}),
       close: number(row, modern ? 'ClsPric' : secFull ? 'CLOSE_PRICE' : 'CLOSE'),
       high: number(row, modern ? 'HghPric' : secFull ? 'HIGH_PRICE' : 'HIGH'),
       low: number(row, modern ? 'LwPric' : secFull ? 'LOW_PRICE' : 'LOW'),
@@ -195,6 +201,39 @@ export function parseBhav(csv: string, date: string, isinMap?: Map<string, strin
     result.push(equity);
   }
   if (!result.length) throw new Error(`No EQ equities in bhavcopy ${date}`);
+  return result;
+}
+
+/**
+ * Parse NSE `sec_bhavdata_full` CSV for per-symbol delivery percentage (`DELIV_PER`).
+ * Returns an empty map if the file is not a `sec_bhavdata_full` CSV or has no usable `DELIV_PER` column.
+ */
+export function parseDeliveryPercents(csv: string, expectedDate?: string): Map<string, number> {
+  const result = new Map<string, number>();
+  const trimmed = csv.trim();
+  if (!trimmed || trimmed.startsWith('<')) return result;
+  const rows: Record<string, string>[] = parse(csv, {
+    columns: (headers: string[]) => headers.map(h => h.trim()),
+    bom: true, skip_empty_lines: true, trim: true,
+  });
+  if (!rows.length || !('SYMBOL' in rows[0]!) || !('DELIV_PER' in rows[0]!)) return result;
+  for (const row of rows) {
+    if (row.SERIES && row.SERIES !== 'EQ') continue;
+    if (expectedDate && row.DATE1) {
+      try {
+        if (parseBhavDate(row.DATE1) !== expectedDate) return new Map();
+      } catch {
+        return new Map();
+      }
+    }
+    const symbol = row.SYMBOL?.trim().toUpperCase();
+    const raw = row.DELIV_PER?.trim();
+    if (!symbol || !raw || /^(?:|-|--|NA|N\/A)$/i.test(raw)) continue;
+    const value = Number(raw);
+    if (Number.isFinite(value) && value >= 0 && value <= 100) {
+      result.set(symbol, value);
+    }
+  }
   return result;
 }
 
@@ -305,6 +344,46 @@ export class BhavStore {
     const rows = parseBhav(csv, date, this.isinMap);
     await atomicWrite(file, csv);
     return rows;
+  }
+
+  async loadDeliveryMap(date: string): Promise<Map<string, number>> {
+    dateValue(date);
+    const stamp = date.slice(8, 10) + date.slice(5, 7) + date.slice(0, 4);
+    const cacheFile = path.join(this.root, 'bhav', `sec_bhavdata_full_${stamp}.csv`);
+    const cached = await readOptional(cacheFile);
+    if (cached) {
+      try {
+        return parseDeliveryPercents(cached.toString('utf8'), date);
+      } catch {
+        return new Map();
+      }
+    }
+    try {
+      const response = await this.request(fallbackArchiveUrl(date), {
+        headers: { ...NSE_BROWSER_HEADERS, Accept: 'text/csv,application/zip,*/*' },
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (!response.ok) {
+        console.warn(JSON.stringify({ event: 'delivery_map_unavailable', date, status: response.status }));
+        return new Map();
+      }
+      const buffer = new Uint8Array(await response.arrayBuffer());
+      if (buffer.byteLength > 20_000_000) return new Map();
+      const csv = (buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4B && buffer[2] === 0x03 && buffer[3] === 0x04)
+        ? strFromU8(Object.values(unzipSync(buffer, { filter: entry => entry.name.endsWith('.csv') && entry.originalSize <= 60_000_000 }))[0]!)
+        : Buffer.from(buffer).toString('utf8');
+      const map = parseDeliveryPercents(csv, date);
+      if (map.size > 0) {
+        await atomicWrite(cacheFile, csv);
+      }
+      return map;
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'delivery_map_error', date,
+        error: error instanceof Error ? error.message.slice(0, 120) : String(error).slice(0, 120),
+      }));
+      return new Map();
+    }
   }
 
   async history(date: string, settings = loadScreeningConfig()): Promise<BhavHistory> {
@@ -470,6 +549,7 @@ export function computeInitialSetupScore(metrics: {
   turnover20dCr: number;
   gapTodayPercent?: number;
   upperWickPercent?: number;
+  deliveryPercent?: number;
   marketBreadthPercent?: number;
 }): number {
   let score = 30;
@@ -503,6 +583,14 @@ export function computeInitialSetupScore(metrics: {
   if (metrics.upperWickPercent !== undefined) {
     if (metrics.upperWickPercent < 0.5) score += 8;
     else if (metrics.upperWickPercent >= 1.5) score -= 8;
+  }
+
+  // Delivery % (NSE sec_bhavdata_full): strongest out-of-sample separator of sure-shot winners vs intraday churn
+  if (metrics.deliveryPercent !== undefined) {
+    if (metrics.deliveryPercent >= 45) score += 14;
+    else if (metrics.deliveryPercent >= 35) score += 6;
+    else if (metrics.deliveryPercent < 25) score -= 18;
+    else if (metrics.deliveryPercent < 30) score -= 6;
   }
 
   if (metrics.turnover20dCr >= 50) score += 12;
@@ -627,6 +715,7 @@ export function screen(
           turnover20dCr,
           gapTodayPercent,
           upperWickPercent,
+          deliveryPercent: current.deliveryPercent,
           marketBreadthPercent,
         })
         : undefined;
@@ -648,6 +737,8 @@ export function screen(
         prior20dReturnPercent,
         volumeRatio20d,
         turnover20dCr,
+        signalLow: current.low,
+        ...(current.deliveryPercent !== undefined ? { deliveryPercent: roundTwo(current.deliveryPercent) } : {}),
         ...(gapTodayPercent !== undefined ? { gapTodayPercent } : {}),
         ...(upperWickPercent !== undefined ? { upperWickPercent } : {}),
         ...(marketBreadthPercent !== undefined ? { marketBreadthPercent } : {}),

@@ -88,6 +88,11 @@ function applyPostNseSetupScore(candidate: Candidate): void {
     else if (mcap >= 1500) delta += 4;
     else if (mcap > 0) delta -= 10;
   }
+  const deliv = candidate.deliveryPercent;
+  if (deliv !== undefined && pe !== null) {
+    if (deliv >= 35 && pe >= 40) delta += 8;
+    else if (deliv < 25 && pe > 0 && pe < 30) delta -= 12;
+  }
   if (shouldSuppressRepeat(candidate, pe)) delta -= 25;
   else if ((candidate.recentRepeatCount ?? 0) > 0) delta -= 5;
   candidate.setupScore = Math.max(0, Math.min(100, Math.round(candidate.setupScore + delta)));
@@ -197,6 +202,16 @@ export class Jobs {
           event: 'missing_archive_dates', runId: job.id, dates: store.missingDates,
           explanation: 'NSE returned 404; these dates are omitted, not assumed to be confirmed holidays.',
         }));
+      }
+      // Enrich signal-day equities with NSE delivery % (`DELIV_PER`) from sec_bhavdata_full (non-fatal single cached file).
+      const deliveryMap = await store.loadDeliveryMap(job.date);
+      if (deliveryMap.size > 0) {
+        for (const eq of history.current) {
+          const deliv = deliveryMap.get(eq.symbol.trim().toUpperCase());
+          if (deliv !== undefined && eq.deliveryPercent === undefined) {
+            eq.deliveryPercent = deliv;
+          }
+        }
       }
       const candidates = screen(history, job.settings);
       job.screened = candidates;
