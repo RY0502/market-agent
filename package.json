@@ -30,6 +30,7 @@
     "dotenv": "^16.4.0",
     "fflate": "^0.8.2",
     "freetier-deepagent-framework": "github:RY0502/freetier-deepagent-framework#ca8b0dd1b60488ecf9d1a7540c05dba04ae8f680",
+    "undici": "^7.30.1",
     "zod": "^3.23.0"
   },
   "devDependencies": {

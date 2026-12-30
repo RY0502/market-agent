@@ -3,6 +3,7 @@ import { parse } from 'csv-parse/sync';
 import { unzipSync, strFromU8 } from 'fflate';
 import { addDays, dateValue } from './dates.js';
 import { atomicWrite, readOptional } from './storage.js';
+import { defaultNseFetch } from './proxy.js';
 import type { BhavHistory, Candidate } from './bhav.js';
 
 interface Source { url: string; excerpt: string }
@@ -117,7 +118,7 @@ export function parsePr(data: Uint8Array, date: string) {
 
 export class NseFundamentalsStore {
   downloads = { pe: 0, pr: 0 };
-  constructor(private root: string, private request: typeof fetch = fetch) {}
+  constructor(private root: string, private request: typeof fetch = defaultNseFetch) {}
 
   private async load<T>(date: string, type: 'pe' | 'pr', parseData: (data: Buffer) => T): Promise<T | undefined> {
     const file = path.join(this.root, 'nse', `${date}.${type}.${type === 'pe' ? 'csv' : 'zip'}`);

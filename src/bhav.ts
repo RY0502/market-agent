@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { parse } from 'csv-parse/sync';
 import { unzipSync, strFromU8 } from 'fflate';
 import { addDays, dateValue } from './dates.js';
+import { defaultNseFetch } from './proxy.js';
 import { atomicWrite, readOptional } from './storage.js';
 import { ACTIVE_GROUPS, loadScreeningConfig, SHORTLIST_SIZE, withinPrice, withinTurnover, type ScreeningConfig } from './screening.js';
 import type { NseFundamentals } from './nse-fundamentals.js';
@@ -209,7 +210,7 @@ export class BhavStore {
 
   constructor(
     public readonly root: string,
-    private request: typeof fetch = fetch,
+    private request: typeof fetch = defaultNseFetch,
     private retryDelayMs = 1_500,
   ) {}
 
