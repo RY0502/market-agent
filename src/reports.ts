@@ -1,6 +1,7 @@
 import type { PricePoint } from './bhav.js';
 import type { RankedStock } from './research.js';
 import { isTradingViewSource } from './tradingview-source.js';
+import { detectSectorLabels, highlightSectorGuidanceHtml } from './sector-momentum.js';
 import { evidenceUrl, researchQuality } from './research-quality.js';
 
 export interface ReportReference {
@@ -363,7 +364,14 @@ header,section,footer{overflow-wrap:anywhere}footer{padding:0 8px 20px}
 ${candidate.deliveryPercent !== undefined ? `<div class="card">Delivery %<span class="value">${escape(number(candidate.deliveryPercent))}%</span><span class="muted">${candidate.deliveryPercent >= 45 ? 'Strong accumulation (real buying)' : candidate.deliveryPercent >= 35 ? 'Healthy delivery support' : candidate.deliveryPercent < 25 ? 'Low delivery / intraday churn risk' : 'Moderate delivery'}</span></div>` : ''}
 ${candidate.signalLow !== undefined ? `<div class="card">3-day invalidation<span class="value">${money(candidate.signalLow)}</span><span class="muted">Signal-day low (${escape(candidate.asOfDate)}): closing below within 3 trading days invalidates breakout</span></div>` : ''}
 <div class="card">Monthly trend profile<span class="value" style="font-size:18px">${candidate.averageTurnoverCr && candidate.averageTurnoverCr >= 10 ? 'Institutional Trend' : 'Momentum Swing'}</span><span class="muted">30-day positional horizon</span></div></div>
-${candidate.sectorGuidance ? `<p style="margin:12px 0 0;padding:8px 12px;background:#eef6ff;border:1px solid #cfe2ff;border-radius:8px;font-size:13px;color:#1e3a8a"><strong>Sector focus (NSE indices):</strong> ${escape(candidate.sectorGuidance)}</p>` : ''}
+${candidate.sectorGuidance ? (() => {
+  const sectorLabels = detectSectorLabels({
+    symbol: candidate.symbol,
+    name: candidate.name,
+    text: [assessment.marketContext, assessment.classificationReason, ...(assessment.reasons ?? [])].join(' '),
+  });
+  return `<p style="margin:12px 0 0;padding:8px 12px;background:#eef6ff;border:1px solid #cfe2ff;border-radius:8px;font-size:13px;color:#1e3a8a"><strong>Sector focus (NSE indices):</strong> ${highlightSectorGuidanceHtml(candidate.sectorGuidance, sectorLabels, escape)}</p>`;
+})() : ''}
 <p class="muted">${isCleanClose ? 'Ranked by profit probability, setup safety score (close strength, liquidity &amp; tight base), and research risk; past price moves do not guarantee future returns.' : 'Rank by past price movement, not safety, evidence confidence or expected return. An intraday high-to-high comparison is not a realised investment return.'}</p>
 <p class="badge">${escape(cacheText)}</p>${cache?.backgroundResearchedAt ? `<p class="muted">Background researched: ${escape(cache.backgroundResearchedAt)}</p>` : ''}
 <p class="muted">Assessment recorded: ${escape(stock.research.researchedAt)}</p>${stock.research.failure

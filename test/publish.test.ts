@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { createPublisher, publicationFile, publicationRow } from '../src/publish.js';
+import { createPublisher, hasShortTermGainPotential, meetsInitialShortTermCriteria, publicationFile, publicationRow } from '../src/publish.js';
 import { fetchRecentTopGainers } from '../src/agent.js';
 import { initializeStorage } from '../src/storage.js';
 import { candidate, research, reportReference } from './helpers.js';
 
-const stock = () => ({ candidate: candidate(), research: research(), riskScore: 20, recoveryScore: 80, rank: 1, report: reportReference() });
+const stock = () => ({
+  candidate: candidate({ deliveryPercent: 48 }),
+  research: research('EXAMPLE', { pe: { value: 55, source: { url: 'https://example.org', excerpt: 'PE 55' } } }),
+  riskScore: 20, recoveryScore: 80, rank: 1, report: reportReference(),
+});
 const displayKeys = ['change', 'change_percent', 'name', 'price', 'profit_probability', 'report_url', 'short_term_gain_potential', 'updated_at'];
 
 test('missing, expired or non-HTTPS report references prevent all Supabase operations', async () => {
@@ -98,18 +102,21 @@ test('publication payload contains only display columns, never reasons or metada
   };
   assert.equal(publicationRow(repeatAlert, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
 
+  // Initial criteria: fresh strong leader repeat kept for initial screening, blocked in final strict STGP
   const freshLeaderRepeat = {
     ...stock(),
     research: research('EXAMPLE', { profitProbability: 'high', pe: { value: 40.2, source: { url: 'https://example.org', excerpt: 'PE 40.2' } } }),
-    candidate: { ...stock().candidate, recentRepeatCount: 1, prior5dReturnPercent: 3.7 },
+    candidate: { ...stock().candidate, recentRepeatCount: 1, prior5dReturnPercent: 3.7, deliveryPercent: 48 },
   };
-  assert.equal(publicationRow(freshLeaderRepeat, '2026-10-27T12:00:00Z').short_term_gain_potential, true);
+  assert.equal(meetsInitialShortTermCriteria(freshLeaderRepeat), true, 'Fresh strong leader repeat kept in initial criteria');
+  assert.equal(publicationRow(freshLeaderRepeat, '2026-10-27T12:00:00Z').short_term_gain_potential, false, 'Repeat alert blocked in final strict STGP');
 
   const multiRepeatBlocked = {
     ...stock(),
     research: research('EXAMPLE', { profitProbability: 'high', pe: { value: 40.2, source: { url: 'https://example.org', excerpt: 'PE 40.2' } } }),
-    candidate: { ...stock().candidate, recentRepeatCount: 2, prior5dReturnPercent: 1.0 },
+    candidate: { ...stock().candidate, recentRepeatCount: 2, prior5dReturnPercent: 1.0, deliveryPercent: 48 },
   };
+  assert.equal(meetsInitialShortTermCriteria(multiRepeatBlocked), false);
   assert.equal(publicationRow(multiRepeatBlocked, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
 
   const medLowPeTrap = {
@@ -118,15 +125,17 @@ test('publication payload contains only display columns, never reasons or metada
     riskScore: 30,
     candidate: { ...stock().candidate, averageTurnover: 250_000_000, closeLocInRange: 0.8 }, // 25 Cr < 50 Cr fails for PE < 25
   };
+  assert.equal(meetsInitialShortTermCriteria(medLowPeTrap), false);
   assert.equal(publicationRow(medLowPeTrap, '2026-10-27T12:00:00Z').short_term_gain_potential, false);
 
   const medLowPeLiquidOk = {
     ...stock(),
     research: research('EXAMPLE', { profitProbability: 'medium', pe: { value: 21, source: { url: 'https://example.org', excerpt: 'PE 21' } } }),
     riskScore: 30,
-    candidate: { ...stock().candidate, averageTurnover: 550_000_000, closeLocInRange: 0.8, prior5dReturnPercent: 1, tightRange10dPercent: 10 }, // 55 Cr >= 50 Cr passes
+    candidate: { ...stock().candidate, averageTurnover: 550_000_000, closeLocInRange: 0.8, prior5dReturnPercent: 1, tightRange10dPercent: 10 }, // 55 Cr >= 50 Cr passes initial only
   };
-  assert.equal(publicationRow(medLowPeLiquidOk, '2026-10-27T12:00:00Z').short_term_gain_potential, true);
+  assert.equal(meetsInitialShortTermCriteria(medLowPeLiquidOk), true, 'Liquid PE 21 passes initial criteria');
+  assert.equal(publicationRow(medLowPeLiquidOk, '2026-10-27T12:00:00Z').short_term_gain_potential, false, 'PE 21 < 40 fails final strict STGP');
 
   const extremeLowPeHighBlocked = {
     ...stock(),
@@ -163,6 +172,18 @@ test('publication payload contains only display columns, never reasons or metada
     candidate: { ...stock().candidate, deliveryPercent: 48 },
   };
   assert.equal(publicationRow(highStrongDeliv, '2026-10-27T12:00:00Z').short_term_gain_potential, true);
+
+  // Final strict STGP gate requires ALL 4: initial criteria, Delivery >= 45%, P/E >= 40, and 0 repeats
+  assert.equal(hasShortTermGainPotential({ ...highStrongDeliv, candidate: { ...highStrongDeliv.candidate, deliveryPercent: 44.9 } }), false);
+  assert.equal(hasShortTermGainPotential({ ...highStrongDeliv, candidate: { ...highStrongDeliv.candidate, deliveryPercent: undefined } }), false);
+  assert.equal(hasShortTermGainPotential({ ...highStrongDeliv, research: research('EXAMPLE', { profitProbability: 'high', pe: { value: 39.9, source: { url: 'https://example.org', excerpt: 'PE 39.9' } } }) }), false);
+  assert.equal(hasShortTermGainPotential({ ...highStrongDeliv, research: research('EXAMPLE', { profitProbability: 'high', pe: null }) }), false);
+  assert.equal(hasShortTermGainPotential({ ...highStrongDeliv, candidate: { ...highStrongDeliv.candidate, recentRepeatCount: 1 } }), false);
+  assert.equal(hasShortTermGainPotential({
+    ...highStrongDeliv,
+    research: research('EXAMPLE', { profitProbability: 'high', pe: { value: 40, source: { url: 'https://example.org', excerpt: 'PE 40' } } }),
+    candidate: { ...highStrongDeliv.candidate, deliveryPercent: 45, recentRepeatCount: 0 },
+  }), true);
 });
 
 test('fetchRecentTopGainers queries report_url and extracts repeat counts over prior 7 runs', async () => {

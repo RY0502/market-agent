@@ -8,7 +8,11 @@ import { ACTIVE_GROUPS } from './screening.js';
 
 export const MAX_HISTORY_ROWS = 750;
 
-export function hasShortTermGainPotential(stock: RankedStock): boolean {
+/**
+ * Initial short-term screening/risk qualification prior to the final strict
+ * high-conviction `short_term_gain_potential` label gate.
+ */
+export function meetsInitialShortTermCriteria(stock: RankedStock): boolean {
   if (stock.candidate.group !== 'gainers') return false;
   const assessment = stock.research.assessment;
   const prob = assessment.profitProbability;
@@ -48,6 +52,21 @@ export function hasShortTermGainPotential(stock: RankedStock): boolean {
   }
 
   return false;
+}
+
+/**
+ * Final strict `short_term_gain_potential` label saved to Supabase:
+ * true only when initial criteria pass AND Delivery % >= 45%, P/E >= 40,
+ * and this is the stock's first fresh appearance (no repeat alerts in the prior 1-2 weeks).
+ */
+export function hasShortTermGainPotential(stock: RankedStock): boolean {
+  if (!meetsInitialShortTermCriteria(stock)) return false;
+  const candidate = stock.candidate;
+  const peValue = stock.research.assessment.pe?.value ?? candidate.nse?.pe?.value ?? candidate.nse?.adjustedPe ?? null;
+  if (candidate.deliveryPercent === undefined || candidate.deliveryPercent < 45) return false;
+  if (peValue === null || peValue < 40) return false;
+  if ((candidate.recentRepeatCount ?? 0) > 0) return false;
+  return true;
 }
 
 export function publicationRow(stock: RankedStock, updatedAt: string) {

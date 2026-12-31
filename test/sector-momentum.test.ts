@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { computeSectorGuidance, loadSectorGuidance, parseIndexCloses } from '../src/sector-momentum.js';
+import { computeSectorGuidance, detectSectorLabels, highlightSectorGuidanceHtml, loadSectorGuidance, parseIndexCloses } from '../src/sector-momentum.js';
 
 const baseCsv = (date: string, nifty: number, pharma: number, defence: number, auto: number, realty: number, it: number) =>
   `Index Name,Index Date,Open Index Value,High Index Value,Low Index Value,Closing Index Value,Points Change,Change(%),Volume,Turnover (Rs. Cr.),P/E,P/B,Div Yield\n` +
@@ -62,4 +62,20 @@ test('loadSectorGuidance caches fetched CSVs and fails safely to null on errors'
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('detectSectorLabels and highlightSectorGuidanceHtml bold matched stock sector safely', () => {
+  assert.ok(detectSectorLabels({ symbol: 'SAILIFE', name: 'SAI LIFE SCIENCES LTD' }).includes('Pharma'));
+  assert.ok(detectSectorLabels({ symbol: 'KRISHNADEF', name: 'KRISHNA DEF AND ALD IND L' }).includes('Defence'));
+  assert.deepEqual(detectSectorLabels({ symbol: 'HDFCBANK', name: 'HDFC BANK LTD' }), ['Private Bank', 'Bank']);
+  assert.ok(detectSectorLabels({ symbol: 'XYZ', name: 'XYZ CORP', text: 'Leading specialty chemicals manufacturer' }).includes('Chemicals'));
+
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const line = 'Leading (2026-12-01 to 2026-12-29, Nifty 50 -2.4%): Pharma +7.1%, Defence -0.9% | Lagging: Realty -5.4%';
+  const highlighted = highlightSectorGuidanceHtml(line, ['Pharma'], esc);
+  assert.match(highlighted, /<strong[^>]*>Pharma \+7\.1%<\/strong>/);
+  assert.doesNotMatch(highlighted, /<strong[^>]*>Defence -0\.9%<\/strong>/);
+
+  const notInList = highlightSectorGuidanceHtml(line, ['IT'], esc);
+  assert.match(notInList, /\(Stock sector: <strong>IT<\/strong>\)/);
 });
